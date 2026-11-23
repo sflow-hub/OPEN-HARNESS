@@ -1,0 +1,871 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:root {
+  --hr-body-bg: #ebece4;
+  --hr-body-dot: #c8cdbf;
+  --hr-focus: #527630;
+  --hr-dot: #52752d;
+  --hr-dot-ring: #e7eddc;
+  --hr-avatar-a: #dedfce;
+  --hr-avatar-a-ink: #485137;
+  --hr-avatar-b: #f2dec9;
+  --hr-avatar-b-ink: #815130;
+  --hr-avatar-c: #e2deed;
+  --hr-avatar-c-ink: #5f507f;
+  --hr-failed: #8b3a2a;
+  --hr-error-bg: #fce9e6;
+  --hr-error-ink: #7a2b1e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --hr-body-bg: #111613;
+    --hr-body-dot: transparent;
+    --hr-focus: #b1de70;
+    --hr-dot: #bfdb7b;
+    --hr-dot-ring: #303c28;
+    --hr-avatar-a: #3e4434;
+    --hr-avatar-a-ink: #d4dcc0;
+    --hr-avatar-b: #493a2f;
+    --hr-avatar-b-ink: #edc5a0;
+    --hr-avatar-c: #3d384b;
+    --hr-avatar-c-ink: #d5c9e9;
+    --hr-failed: #e8a090;
+    --hr-error-bg: #3a2420;
+    --hr-error-ink: #f0c4bc;
+  }
+}
+
+html {
+  height: 100%;
+  color-scheme: light dark;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
+  background-color: var(--hr-body-bg);
+  background-image: radial-gradient(var(--hr-body-dot) 0.6px, transparent 0.6px);
+  background-size: 14px 14px;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#harness-remote {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 100dvh;
+  min-width: 0;
+}
+
+#harness-remote .hr-phone {
+  --paper: #f8f8f3;
+  --surface: #fffffb;
+  --ink: #19201e;
+  --muted-ink: #525e56;
+  --line: #d7dcd2;
+  --faint: #ecede6;
+  --signal: #d7f579;
+  --run-ink: #1c2823;
+  --running: #425c26;
+  --waiting: #854313;
+  --callout: #faead7;
+  --callout-edge: #e9caaa;
+  --callout-ink: #653813;
+  --ui: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--paper);
+  color: var(--ink);
+  font: 15px/1.42 var(--ui);
+  text-align: left;
+}
+
+@media (prefers-color-scheme: dark) {
+  #harness-remote .hr-phone {
+    --paper: #161b19;
+    --surface: #1e2421;
+    --ink: #f0f2ea;
+    --muted-ink: #b3bdb3;
+    --line: #39423b;
+    --faint: #2b332d;
+    --running: #c0d98f;
+    --waiting: #edba8a;
+    --callout: #392b21;
+    --callout-edge: #5e4636;
+    --callout-ink: #f3ceab;
+  }
+}
+
+#harness-remote h1,
+#harness-remote h2,
+#harness-remote h3,
+#harness-remote p {
+  margin: 0;
+  color: inherit;
+}
+
+#harness-remote h1 {
+  font: 650 36px/1.07 var(--ui);
+  letter-spacing: -0.065em;
+  overflow-wrap: anywhere;
+}
+
+#harness-remote h2 {
+  font: 620 19px/1.2 var(--ui);
+  letter-spacing: -0.04em;
+}
+
+#harness-remote h3 {
+  font: 620 16px/1.3 var(--ui);
+  letter-spacing: -0.025em;
+}
+
+#harness-remote button {
+  appearance: none;
+  border: 0;
+  background: none;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  text-align: inherit;
+  font: inherit;
+  min-width: 0;
+}
+
+#harness-remote button:not(:disabled) {
+  cursor: pointer;
+}
+
+#harness-remote button:focus-visible,
+#harness-remote textarea:focus-visible,
+#harness-remote select:focus-visible {
+  outline: 3px solid var(--hr-focus);
+  outline-offset: -3px;
+}
+
+#harness-remote button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#harness-remote .hr-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 20px;
+  padding: 12px 0 9px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+#harness-remote .hr-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 690;
+  letter-spacing: -0.045em;
+  font-size: 16px;
+}
+
+#harness-remote .hr-logo {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--run-ink);
+}
+
+#harness-remote .hr-logo b {
+  display: block;
+  width: 4px;
+  height: 12px;
+  background: var(--signal);
+  transform: skewX(-19deg);
+}
+
+#harness-remote .hr-logo b:nth-child(2) {
+  width: 5px;
+  height: 4px;
+}
+
+#harness-remote .hr-connection {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 590;
+  padding: 0 3px;
+}
+
+#harness-remote .hr-dot {
+  border-radius: 50%;
+  background: var(--hr-dot);
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 0 3px var(--hr-dot-ring);
+  margin: 0 3px;
+}
+
+#harness-remote .hr-off .hr-dot {
+  background: var(--muted-ink);
+  box-shadow: 0 0 0 3px var(--faint);
+}
+
+#harness-remote .hr-main {
+  padding: 21px 20px 18px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+#harness-remote .hr-heading,
+#harness-remote .hr-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+#harness-remote .hr-heading {
+  margin: 0 0 17px;
+  flex-wrap: wrap;
+}
+
+#harness-remote .hr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 10px;
+  background: var(--ink);
+  color: var(--paper);
+  padding: 10px 14px;
+  min-height: 44px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#harness-remote .hr-btn.hr-outline {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+#harness-remote .hr-btn.hr-quiet {
+  background: var(--faint);
+  color: var(--ink);
+}
+
+#harness-remote .hr-btn.hr-wide {
+  width: 100%;
+}
+
+#harness-remote .hr-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+#harness-remote .hr-hero {
+  width: 100%;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: block;
+  padding: 18px 18px 12px;
+  background: var(--run-ink);
+  color: #f1f5e7;
+  border: 1px solid #33443a;
+  border-radius: var(--feature-radius, 16px);
+}
+
+#harness-remote .hr-hero::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 0 35%;
+  background-image:
+    linear-gradient(#c8dbc00c 1px, transparent 1px),
+    linear-gradient(90deg, #c8dbc00c 1px, transparent 1px);
+  background-size: 14px 14px;
+  mask-image: linear-gradient(to right, transparent, #000 45%);
+}
+
+#harness-remote .hr-mono {
+  font: 530 11px/1.4 var(--mono);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+#harness-remote .hr-hero .hr-mono {
+  color: #c6d0bd;
+}
+
+#harness-remote .hr-runlabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+#harness-remote .hr-pulse {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 12px;
+}
+
+#harness-remote .hr-pulse b {
+  display: block;
+  width: 2px;
+  background: var(--signal);
+  height: 5px;
+}
+
+#harness-remote .hr-pulse b:nth-child(2) {
+  height: 10px;
+}
+
+#harness-remote .hr-pulse b:nth-child(3) {
+  height: 7px;
+}
+
+#harness-remote .hr-hero-body {
+  margin: 12px 0 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+#harness-remote .hr-hero-title {
+  color: #f4f6eb;
+  font: 560 28px/1.02 var(--ui);
+  letter-spacing: -0.058em;
+  overflow-wrap: anywhere;
+  display: block;
+}
+
+#harness-remote .hr-hero-foot {
+  border-top: 1px solid #465349;
+  padding-top: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  color: #d0d8c9;
+  font-size: 12px;
+}
+
+#harness-remote .hr-machine {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#harness-remote .hr-alert {
+  margin: 10px 0 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--callout-edge);
+  color: var(--callout-ink);
+  background: var(--callout);
+}
+
+#harness-remote .hr-alert > svg:first-child {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+#harness-remote .hr-alert > svg:last-child {
+  width: 16px;
+  height: 16px;
+  margin-left: auto;
+  flex: none;
+}
+
+#harness-remote .hr-alert > span {
+  flex: 1;
+}
+
+#harness-remote .hr-alert strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.022em;
+}
+
+#harness-remote .hr-alert small {
+  display: block;
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+#harness-remote .hr-section {
+  margin-top: 22px;
+}
+
+#harness-remote .hr-rows {
+  margin-top: 7px;
+}
+
+#harness-remote .hr-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+#harness-remote .hr-rows .hr-row:last-child {
+  border-bottom: 0;
+}
+
+#harness-remote .hr-avatar {
+  flex: 0 0 auto;
+  width: 37px;
+  height: 37px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: var(--hr-avatar-a);
+  color: var(--hr-avatar-a-ink);
+}
+
+#harness-remote .hr-avatar.tone-b {
+  background: var(--hr-avatar-b);
+  color: var(--hr-avatar-b-ink);
+}
+
+#harness-remote .hr-avatar.tone-c {
+  background: var(--hr-avatar-c);
+  color: var(--hr-avatar-c-ink);
+}
+
+#harness-remote .hr-avatar .hr-icon {
+  width: 21px;
+  height: 21px;
+}
+
+#harness-remote .hr-row-copy {
+  display: grid;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+#harness-remote .hr-row-copy b {
+  font-size: 15px;
+  font-weight: 640;
+  letter-spacing: -0.025em;
+}
+
+#harness-remote .hr-row-copy small,
+#harness-remote .hr-sub {
+  color: var(--muted-ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#harness-remote .hr-state {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted-ink);
+  font-size: 11px;
+  font-weight: 580;
+}
+
+#harness-remote .hr-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+}
+
+#harness-remote .hr-state.running {
+  color: var(--running);
+}
+
+#harness-remote .hr-state.running::before {
+  background: currentColor;
+}
+
+#harness-remote .hr-state.waiting {
+  color: var(--waiting);
+}
+
+#harness-remote .hr-state.waiting::before {
+  border-radius: 1px;
+  transform: rotate(45deg);
+  background: currentColor;
+}
+
+#harness-remote .hr-state.failed {
+  color: var(--hr-failed);
+}
+
+#harness-remote .hr-nav {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  padding: 3px 10px calc(6px + env(safe-area-inset-bottom));
+  flex-shrink: 0;
+}
+
+#harness-remote .hr-nav button {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 4px;
+  min-height: 52px;
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 560;
+  color: var(--muted-ink);
+  position: relative;
+}
+
+#harness-remote .hr-nav .hr-icon {
+  width: 18px;
+  height: 18px;
+}
+
+#harness-remote .hr-nav button[aria-current="page"] {
+  color: var(--ink);
+  font-weight: 680;
+}
+
+#harness-remote .hr-nav button[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: calc(50% - 14px);
+  width: 28px;
+  height: 3px;
+  background: var(--ink);
+  border-radius: 0 0 3px 3px;
+}
+
+#harness-remote .hr-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  color: var(--muted-ink);
+  font-size: 12px;
+  margin: -12px 0 5px;
+}
+
+#harness-remote .hr-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  color: var(--muted-ink);
+  font-size: 13px;
+}
+
+#harness-remote .hr-stack {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+#harness-remote .hr-card {
+  display: block;
+  padding: 15px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+#harness-remote .hr-card[role="group"] .hr-mono {
+  color: var(--muted-ink);
+}
+
+#harness-remote .hr-card h3 {
+  margin: 5px 0;
+}
+
+#harness-remote .hr-card p {
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#harness-remote .hr-runrow {
+  align-items: flex-start;
+  gap: 9px;
+}
+
+#harness-remote .hr-runrow .hr-state {
+  margin-top: 4px;
+}
+
+#harness-remote .hr-timeline {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+#harness-remote .hr-timeline li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  gap: 10px;
+  padding-bottom: 14px;
+}
+
+#harness-remote .hr-timeline li:last-child {
+  padding-bottom: 0;
+}
+
+#harness-remote .hr-timeline li::before {
+  content: "";
+  margin-top: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--muted-ink);
+  background: var(--paper);
+  z-index: 1;
+}
+
+#harness-remote .hr-timeline li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 13px;
+  bottom: -6px;
+  left: 3px;
+  width: 1px;
+  background: var(--line);
+}
+
+#harness-remote .hr-timeline b {
+  font-size: 12px;
+  font-weight: 650;
+}
+
+#harness-remote .hr-timeline p {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+#harness-remote .hr-form {
+  display: grid;
+  gap: 13px;
+  margin-top: 20px;
+}
+
+#harness-remote .hr-form label {
+  display: grid;
+  gap: 6px;
+  font: 600 13px/1.4 var(--ui);
+  color: var(--ink);
+}
+
+#harness-remote .hr-form textarea,
+#harness-remote .hr-form select {
+  display: block;
+  width: 100%;
+  padding: 11px 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 400 16px/1.4 var(--ui);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+#harness-remote .hr-form textarea {
+  resize: vertical;
+  min-height: 82px;
+}
+
+#harness-remote .hr-form .hr-btn {
+  justify-self: end;
+}
+
+#harness-remote .hr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-top: 14px;
+}
+
+#harness-remote .hr-approval-card {
+  background: var(--callout);
+  border-color: var(--callout-edge);
+  color: var(--callout-ink);
+}
+
+#harness-remote .hr-code {
+  margin-top: 10px;
+  display: block;
+  font: 500 13px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+#harness-remote .hr-facts {
+  margin: 12px 0 0;
+}
+
+#harness-remote .hr-facts > div {
+  display: grid;
+  grid-template-columns: minmax(85px, 0.6fr) minmax(0, 1fr);
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  gap: 10px;
+  font-size: 13px;
+}
+
+#harness-remote .hr-facts dt {
+  color: var(--muted-ink);
+}
+
+#harness-remote .hr-facts dd {
+  margin: 0;
+  font-weight: 570;
+  overflow-wrap: anywhere;
+}
+
+#harness-remote .hr-offline,
+#harness-remote .hr-banner {
+  display: block;
+  background: var(--faint);
+  border-radius: 8px;
+  color: var(--ink);
+  font-size: 13px;
+  margin-bottom: 14px;
+  padding: 9px 11px;
+}
+
+#harness-remote .hr-banner.hr-error {
+  background: var(--hr-error-bg);
+  color: var(--hr-error-ink);
+}
+
+#harness-remote .hr-empty {
+  margin-top: 18px;
+  padding: 22px 16px;
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  color: var(--muted-ink);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+#harness-remote .hr-connect {
+  display: grid;
+  gap: 18px;
+  padding-top: 28px;
+  text-align: center;
+}
+
+#harness-remote .hr-connect-mark {
+  justify-self: center;
+  width: 88px;
+  height: 88px;
+  border-radius: 24px;
+  background: var(--run-ink);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 14px 40px #18231822;
+}
+
+#harness-remote .hr-connect-mark .hr-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+}
+
+#harness-remote .hr-connect-mark .hr-logo b {
+  width: 6px;
+  height: 18px;
+}
+
+#harness-remote .hr-connect-mark .hr-logo b:nth-child(2) {
+  width: 7px;
+  height: 6px;
+}
+
+#harness-remote .hr-connect h1 {
+  font-size: 34px;
+}
+
+#harness-remote .hr-connect p {
+  color: var(--muted-ink);
+  font-size: 15px;
+  line-height: 1.55;
+  margin: 0 auto;
+  max-width: 280px;
+}
+
+#harness-remote .hr-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+#harness-remote .hr-hidden {
+  display: none !important;
+}
+
+@media (max-width: 360px) {
+  #harness-remote .hr-main {
+    padding: 16px 14px;
+  }
+
+  #harness-remote .hr-header {
+    margin: 0 14px;
+  }
+
+  #harness-remote h1 {
+    font-size: 32px;
+  }
+
+  #harness-remote .hr-hero-title {
+    font-size: 25px;
+  }
+}

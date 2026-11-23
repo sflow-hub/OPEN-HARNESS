@@ -74,8 +74,7 @@ function emitAdditional(cli, prompt, keyed) {
     emit({type:'tool_use',part:{type:'tool',callID:'tool-1',tool:'bash',state:{status:'completed',input:{command:'pwd'},output:reply}}});
     emit({type:'step_finish',part:{type:'step-finish',reason:'tool-calls'}});
     emit({type:'step_start',part:{type:'step-start'}});
-    const chunks = keyed ? [reply.slice(0, -4), reply.slice(-4)] : [reply];
-    for (const text of chunks) emit({type:'text',part:{type:'text',text}});
+    emit({type:'text',part:{type:'text',text:reply}});
     if (completed) emit({type:'step_finish',part:{type:'step-finish',reason:'stop'}});
   } else if (cli === 'pi') {
     emit({type:'tool_execution_start',toolCallId:'tool-1',toolName:'bash',args:{command:'pwd'}});

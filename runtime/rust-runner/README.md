@@ -64,7 +64,7 @@ OPEN_HARNESS_RUST_RUNNER="$PWD/target/debug/open-harness-runner" \
   node --test runtime/rust-runner/tests/{adoption,harnesses,recovery}.test.mjs
 ```
 
-The process tests cover all six adapters, isolation, agent-scoped sockets, event delivery, cancellation, and unconfirmed results. The recovery test uses the native coordinator. Build both binaries with `cargo build --locked --workspace` from the repository root. Set `OPEN_HARNESS_RUST_LIVE=1` for its actual Hermes container and local provider fixture. Set `OPEN_HARNESS_RUST_PROVIDER_HOST` if the container needs a different address to reach the fixture.
+The process tests cover all six adapters, isolation, agent-scoped sockets, event delivery, cancellation, and unconfirmed results. The recovery test uses the compatibility coordinator and its development dependencies. Set `OPEN_HARNESS_RUST_LIVE=1` for its actual Hermes container and local provider fixture. Set `OPEN_HARNESS_RUST_PROVIDER_HOST` if the container needs a different address to reach the fixture.
 
 Run the pinned harnesses against local Anthropic Messages, OpenAI Responses, and Chat Completions fixtures. Set the bind address to an interface the test containers can reach. Use `OPEN_HARNESS_RUST_LIVE_ONLY` to check one harness. The OpenCode, Pi, and OpenHands checks also stop a run while the fixture is holding its model response.
 

@@ -214,7 +214,6 @@ fn hermes_context(context: &Path) -> Result<PathBuf> {
     // A remote runner can build a native image without any host-side checkout.
     let hermes = context.join("runtime/hermes");
     fs::create_dir_all(hermes.join("extension"))?;
-    fs::create_dir_all(hermes.join("headless"))?;
     for (name, data) in [
         (
             "Dockerfile.headless",
@@ -222,8 +221,8 @@ fn hermes_context(context: &Path) -> Result<PathBuf> {
         ),
         ("NOTICE.md", include_str!("../../hermes/NOTICE.md")),
         (
-            "headless/managed_entry.py",
-            include_str!("../../hermes/headless/managed_entry.py"),
+            "managed_entry.py",
+            include_str!("../../hermes/managed_entry.py"),
         ),
         (
             "inspect_runtime.py",
@@ -234,8 +233,8 @@ fn hermes_context(context: &Path) -> Result<PathBuf> {
             include_str!("../../hermes/extension/pyproject.toml"),
         ),
         (
-            "headless/open_harness_policy.py",
-            include_str!("../../hermes/headless/open_harness_policy.py"),
+            "extension/open_harness_policy.py",
+            include_str!("../../hermes/extension/open_harness_policy.py"),
         ),
     ] {
         fs::write(hermes.join(name), data)?;

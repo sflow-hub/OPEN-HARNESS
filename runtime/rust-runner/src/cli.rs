@@ -65,7 +65,6 @@ pub async fn run(
         credential.is_some() || (launch.config.is_some() && reference.is_empty()),
         "Save a model credential for this agent before starting work."
     );
-    let stream_key = launch.config.as_ref().and(credential).unwrap_or_default();
     let mut vars = match harness {
         "codex" => vec![("CODEX_API_KEY", credential.unwrap_or_default())],
         "claude-code" => vec![
@@ -201,7 +200,6 @@ pub async fn run(
         let deadline=sleep(Duration::from_secs(24*60*60));
         tokio::pin!(deadline);
         let mut output=cli_protocol::Output::new(harness);
-        let mut pending_text=String::new();
         outbox.event(command.id,run_id,json!({"type":"gateway.ready","session_id":session,"payload":{"harness":harness}}))?;
         let mut done=false;
         let mut buffer=Vec::new();
@@ -220,14 +218,6 @@ pub async fn run(
                     if let Ok(mut value)=serde_json::from_slice::<Value>(&buffer) {
                         engine::redact(&mut value,&secrets);
                         for mut event in output.accept(&value) {
-                            if event["type"] == "message.delta"
-                                && !stream_key.is_empty()
-                                && let Some(text) = event["payload"]["text"].as_str()
-                            {
-                                let safe = crate::plan_run::stream_text(&mut pending_text, text, stream_key);
-                                if safe.is_empty() { continue; }
-                                event["payload"]["text"] = safe.into();
-                            }
                             engine::redact(&mut event["payload"], &secrets);
                             event["session_id"]=session.as_str().into();
                             outbox.event(command.id,run_id,event)?;
@@ -238,11 +228,6 @@ pub async fn run(
                 status=child.wait(), if done=>{
                     let mut result = output.finish(status?.code())?;
                     engine::redact(&mut result, &secrets);
-                    if !pending_text.is_empty() {
-                        outbox.event(command.id, run_id, json!({
-                            "type":"message.delta","session_id":session,"payload":{"text":pending_text}
-                        }))?;
-                    }
                     return Ok(result);
                 },
             }

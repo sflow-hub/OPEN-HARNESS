@@ -11,7 +11,6 @@ import test from 'node:test';
 const binary = process.env.OPEN_HARNESS_RUST_RUNNER;
 const live = process.env.OPEN_HARNESS_RUST_LIVE === '1';
 const repo = resolve(import.meta.dirname, '../../..');
-const coordinatorBinary = process.env.OPEN_HARNESS_TEST_NATIVE_BINARY || join(repo, 'target/debug/open-harness');
 const answer = 'The Rust runner completed the task.';
 const providerKey = 'pilot-provider-key';
 const model = 'gpt-4o-mini';
@@ -106,16 +105,18 @@ test('the Rust runner delivers ordered events and an unacknowledged result after
     endpoint = `http://${process.env.OPEN_HARNESS_RUST_PROVIDER_HOST || 'host.docker.internal'}:${providerPort}/v1`;
   }
 
+  const portPicker = createServer();
+  const coordinatorPort = await listen(portPicker);
+  await close(portPicker);
+  const base = `http://127.0.0.1:${coordinatorPort}`;
   const coordinatorState = join(temp, 'coordinator');
-  children.push(runProcess(coordinatorBinary, ['serve', '--port', '0', '--bind', '127.0.0.1', '--state-dir', coordinatorState], {
-    OPEN_HARNESS_MOCK: '1', OPEN_HARNESS_DISABLE_OS_VAULT: '1',
+  children.push(runProcess(process.execPath, ['--import', 'tsx', 'runtime/service.ts'], {
+    OPEN_HARNESS_MOCK: '1', OPEN_HARNESS_DISABLE_OS_VAULT: '1', OPEN_HARNESS_BIND: '127.0.0.1',
+    OPEN_HARNESS_PORT: String(coordinatorPort), OPEN_HARNESS_STATE_DIR: coordinatorState,
   }));
-  const base = await until(() => logs.match(/serving (http:\/\/127\.0\.0\.1:\d+)/)?.[1], 'coordinator address', () => logs);
   const token = await until(async () => {
     const response = await fetch(base + '/v1/bootstrap').catch(() => null);
-    if (!response?.ok) return null;
-    const bootstrap = await response.json();
-    return bootstrap.runtime?.available && bootstrap.token;
+    return response?.ok && (await response.json()).token;
   }, 'coordinator startup', () => logs);
   const api = async (path, method = 'GET', body) => {
     const response = await fetch(base + path, {
@@ -185,17 +186,16 @@ test('the Rust runner delivers ordered events and an unacknowledged result after
   assert.equal(statSync(join(state, 'rust-connection.json')).mode & 0o777, 0o600);
 
   const profilePath = '/v1/agents/atlas/profile';
-  await api('/v1/agents', 'POST', { id: 'atlas', name: 'Atlas', role: 'Test agent', harness: 'hermes' });
+  await api('/v1/agents/sync', 'POST', { agents: [{ id: 'atlas', name: 'Atlas', role: 'Test agent', instructions: 'Answer briefly.', memory: [] }] });
   await api('/v1/secrets', 'POST', { name: 'RUST_PILOT_KEY', value: providerKey });
   const { profile } = await api(profilePath);
   const source = join(coordinatorState, 'agents/atlas/private');
-  await api('/v1/files?scope=private&agentId=atlas', 'POST', { name: 'imported.txt', content: 'Move this file with the agent.' });
+  writeFileSync(join(source, 'imported.txt'), 'Move this file with the agent.');
   await api(profilePath, 'PUT', {
     ...profile, allowedTools: [],
     model: { inherit: false, provider: 'openai', model, credentialRef: 'RUST_PILOT_KEY', baseUrl: endpoint },
-    computer: { ...profile.computer, access: 'private', desktop: 'none' },
+    computer: { ...profile.computer, machineId: saved.machineId, access: 'private', desktop: 'none' },
   });
-  await api('/v1/agents/atlas/transfer', 'POST', { destinationMachineId: saved.machineId });
   const assignment = await until(async () => {
     const value = await api(profilePath);
     return ['completed', 'failed'].includes(value.transfer?.state) && value;
@@ -235,10 +235,11 @@ test('the Rust runner delivers ordered events and an unacknowledged result after
   }
   else assert.equal(readFileSync(join(state, 'docker-starts'), 'utf8'), 'start\n');
 
+  const current = (await api(profilePath)).profile;
   const movedFile = join(state, 'agents/atlas/private/returned.txt');
   const returned = live ? 'Move back to the coordinator.' : 'r'.repeat(4_000_000);
   writeFileSync(movedFile, returned);
-  await api('/v1/agents/atlas/transfer', 'POST', { destinationMachineId: 'local' });
+  await api(profilePath, 'PUT', { ...current, computer: { ...current.computer, machineId: 'local' } });
   const movedBack = await until(async () => {
     const value = await api(profilePath);
     return (value.transfer?.state === 'failed' || value.profile.computer.machineId === 'local') && value;

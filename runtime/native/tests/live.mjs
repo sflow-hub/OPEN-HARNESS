@@ -111,3 +111,4 @@ test('installed headless harnesses use the native coordinator and a local model'
       }
     });
   });
+
