@@ -35,6 +35,10 @@
   let runs = [];
   let connected = false;
   let host = "";
+  let mode = "https";
+  let pairState = "";
+  let fingerprint = "";
+  let machines = [];
   let booting = true;
   let pollError = "";
   let mutationError = "";
@@ -99,6 +103,12 @@
     }
   }
 
+  async function acknowledge(result) {
+    if (mode === "paired" && result?.deliveryReceipt) {
+      await bridge("received", { requestId: result.deliveryReceipt });
+    }
+  }
+
   function agentById(id) {
     return agents.find((item) => item.id === id);
   }
@@ -110,6 +120,12 @@
   function isHermes(agentId) {
     const agent = agentById(agentId);
     return String(agent?.profile?.harness || "").toLowerCase() === "hermes";
+  }
+
+  function allowed(run, capability) {
+    if (!run) return false;
+    if (typeof run[capability] === "boolean") return run[capability];
+    return mode === "https" && isHermes(run.agent_id);
   }
 
   function toneClass(id) {
@@ -141,6 +157,11 @@
   function statusBadge(state) {
     const label = stateLabels[state] || state.replaceAll("_", " ");
     return `<span class="hr-state ${uiState(state)}">${escape(label)}</span>`;
+  }
+
+  function workerLabel(id) {
+    const worker = machines.find(machine => machine.id === id);
+    return worker ? [worker.name || id, worker.status].filter(Boolean).join(" · ") : id || "—";
   }
 
   function agentName(agentId) {
@@ -230,7 +251,7 @@
       const index = runs.findIndex((item) => String(item.id) === String(runId));
       if (index >= 0 && page.run) runs[index] = page.run;
       else if (page.run && !runById(runId)) runs.push(page.run);
-      if (batch.length < PAGE) break;
+      if (!batch.length || !(page.hasMore ?? (batch.length >= PAGE))) break;
     }
     eventCache.set(runId, collected);
     eventCursors.set(runId, after);
@@ -360,7 +381,7 @@
   function approvalAlert() {
     const pending = [...pendingApprovals.values()].find((item) => {
       const run = runById(item.runId);
-      return run?.state === "waiting_approval" && isHermes(item.agentId);
+      return run?.state === "waiting_approval" && allowed(run, "canDecide");
     });
     if (!pending) return "";
     const name = agentName(pending.agentId);
@@ -389,16 +410,28 @@
   }
 
   function connectView() {
+    const paired = mode === "paired";
+    const hints = {
+      pending: "Compare the phone fingerprint below with the one on your desktop, then confirm the phone in Remote Access.",
+      revoked: "This phone’s access was revoked. Forget this desktop to pair again.",
+      unknown: "The desktop has no active pairing for this phone. Forget it to scan a new invitation.",
+      capacity: "The desktop has reached its phone limit. Revoke an unused phone on the desktop to continue.",
+      expired: "This pairing invitation has expired. Forget it, then generate a new code on the desktop.",
+      offline: "Waiting for the desktop. Keep Open Harness running and Remote Access enabled.",
+      unavailable: "Remote Access is unavailable on this desktop."
+    };
     const busy = booting ? "Checking session…" : "";
     return `${banner(busy)}${syncBanners()}
       <section class="hr-connect" aria-labelledby="connect-title">
         <div class="hr-connect-mark" aria-hidden="true">
           <span class="hr-logo"><b></b><b></b><b></b></span>
         </div>
-        <h1 id="connect-title">Connect</h1>
-        <p>Connect to your workspace to send tasks, follow runs, and review approvals.</p>
-        <button type="button" class="hr-btn hr-wide" data-act="connect"${booting ? " disabled" : ""}>Connect to workspace</button>
-        <p class="hr-sub">Have your coordinator’s HTTPS address and operator token ready.</p>
+        <h1 id="connect-title">${paired ? (pairState === "pending" ? "Confirm this iPhone" : "Paired desktop") : "Connect"}</h1>
+        <p>${paired ? escape(hints[pairState] || "Connecting to your desktop…") : "Scan the QR code in Remote Access on your desktop to follow agents across networks."}</p>
+        ${paired ? `<p class="hr-sub">${escape(host)}</p>${pairState === "pending" ? `<code style="display:block;overflow-wrap:anywhere">${escape(fingerprint)}</code>` : ""}
+          ${makeButton("disconnect","Forget desktop","hr-btn hr-outline",false)}` :
+          `${makeButton("pair","Pair with desktop","hr-btn hr-wide",booting)}
+          ${makeButton("connect","Connect with HTTPS","hr-btn hr-outline",booting)}`}
       </section>`;
   }
 
@@ -448,6 +481,7 @@
       <dl class="hr-facts">
         <div><dt>Status</dt><dd>${escape(activity)}</dd></div>
         <div><dt>Harness</dt><dd>${escape(agent.profile?.harness || "—")}</dd></div>
+        ${mode === "paired" ? `<div><dt>Worker</dt><dd>${escape(workerLabel(agent.machineId))}</dd></div>` : ""}
         <div><dt>Runs</dt><dd>${escape(String(owned.length))}</dd></div>
       </dl>
       <div class="hr-actions">${makeButton("new", `${icon("plus")}New run`, "hr-btn", mutationsDisabled())}</div>
@@ -460,11 +494,11 @@
       return `${back(tabs[view.origin] || "Workspace")}${syncBanners()}${banner("Run unavailable.", "hr-error")}`;
     }
     const agent = agentById(run.agent_id);
-    const hermes = isHermes(run.agent_id);
+
     const lines = timeline(run.id);
     const replyKey = `reply-${run.id}`;
-    const canSteer = connected && hermes && (run.state === "running" || run.state === "waiting_input");
-    const canApprove = connected && hermes && run.state === "waiting_approval" && [...pendingApprovals.values()].some(item => item.runId === run.id);
+    const canSteer = connected && allowed(run, "canSteer") && (run.state === "running" || run.state === "waiting_input");
+    const canApprove = connected && allowed(run, "canDecide") && run.state === "waiting_approval" && [...pendingApprovals.values()].some(item => item.runId === run.id);
     const where =
       view.origin === "agent"
         ? agent?.name || "Agent"
@@ -496,7 +530,7 @@
   function approvalView() {
     const pending = pendingApprovals.get(view.approvalId);
     const run = pending ? runById(pending.runId) : runById(view.runId);
-    if (!pending || run?.state !== "waiting_approval" || !isHermes(run.agent_id)) {
+    if (!pending || run?.state !== "waiting_approval" || !allowed(run, "canDecide")) {
       return `${back("Run thread")}${syncBanners()}${banner("No pending approval for this run.", "hr-error")}`;
     }
     const payload = pending.payload || {};
@@ -514,7 +548,7 @@
       </div>
       <dl class="hr-facts">
         <div><dt>Run</dt><dd>${escape(run.prompt || "Run")}</dd></div>
-        <div><dt>Worker</dt><dd>${escape(run.machine_id || "Coordinator")}</dd></div>
+        <div><dt>Worker</dt><dd>${escape(run.machine_id ? workerLabel(run.machine_id) : "Unassigned")}</dd></div>
         <div><dt>Permission</dt><dd>This action only</dd></div>
       </dl>
       <div class="hr-actions">
@@ -567,11 +601,12 @@
       <dl class="hr-facts">
         <div><dt>Coordinator</dt><dd>${connected && !pollError ? "Online" : "Offline"}</dd></div>
         <div><dt>Host</dt><dd>${host ? escape(host) : "—"}</dd></div>
+        ${mode === "paired" ? machines.map(machine => `<div><dt>${escape(machine.name || machine.id)}</dt><dd>${escape(machine.status || "Unknown")}${machine.lastSeenAt ? ` · ${escape(machine.lastSeenAt)}` : ""}</dd></div>`).join("") : ""}
         <div><dt>Agents</dt><dd>${agents.length ? escape(String(agents.length)) : "—"}</dd></div>
       </dl>
       <div class="hr-stack">
         <p>${connected ? "Disconnect to clear this session and its drafts." : "Connect from the start screen to resume live runs."}</p>
-        ${connected ? makeButton("disconnect", "Disconnect", "hr-btn hr-outline", false) : makeButton("connect", "Connect", "hr-btn hr-outline", booting)}
+        ${connected ? makeButton("disconnect", mode === "paired" ? "Forget desktop" : "Disconnect", "hr-btn hr-outline", false) : makeButton("connect", "Connect", "hr-btn hr-outline", booting)}
       </div>`;
   }
 
@@ -659,12 +694,13 @@
   }
 
   function sendDisabled(draftKey) {
-    return mutationsDisabled() || (view.screen === "run" && awaiting.has(view.runId)) || !(drafts[draftKey] || "").trim();
+    return mutationsDisabled() || (view.screen === "run" && (awaiting.has(view.runId) || !allowed(runById(view.runId), "canSteer") || !["running", "waiting_input"].includes(runById(view.runId)?.state))) || !(drafts[draftKey] || "").trim();
   }
 
   function clearIdentityState() {
     agents = [];
     runs = [];
+    machines = [];
     eventCache.clear();
     eventCursors.clear();
     pendingApprovals.clear();
@@ -680,8 +716,9 @@
 
   async function refreshLists() {
     const activeGeneration = generation;
-    const [agentPage, runPage] = await Promise.all([bridge("agents"), bridge("runs")]);
+    const [agentPage, runPage, machinePage] = await Promise.all([bridge("agents"), bridge("runs"), mode === "paired" ? bridge("machines") : null]);
     if (activeGeneration !== generation) return;
+    machines = Array.isArray(machinePage?.machines) ? machinePage.machines : [];
     agents = Array.isArray(agentPage.agents) ? agentPage.agents : [];
     runs = Array.isArray(runPage.runs) ? runPage.runs : [];
     const watch = new Set(runs.filter(run => run.state === "waiting_approval").map(run => run.id));
@@ -691,10 +728,15 @@
   }
 
   async function poll() {
-    if (!connected || document.visibilityState !== "visible" || pollInFlight) return;
+    if ((!connected && mode !== "paired") || document.visibilityState !== "visible" || pollInFlight) return;
     const activeGeneration = generation;
     pollInFlight = true;
     try {
+      if (mode === "paired") {
+        const session = await bridge("session");
+        if (activeGeneration !== generation) return;
+        if (!session.connected || !connected) { await applySession(session); return; }
+      }
       await refreshLists();
       if (activeGeneration === generation) pollError = "";
     } catch (error) {
@@ -717,8 +759,19 @@
   }
 
   async function applySession(session) {
+    const wasConnected = connected;
+    mode = session?.mode || "https";
+    pairState = session?.state || "";
+    fingerprint = session?.fingerprint || "";
     connected = Boolean(session?.connected);
-    host = connected ? String(session.host || "") : "";
+    host = String(session?.host || "");
+    const grantLost = ["unavailable", "revoked", "unknown", "expired"].includes(pairState);
+    if (!connected && (wasConnected || grantLost)) {
+      generation++;
+      pollInFlight = false;
+      creating = steering = deciding = false;
+      if (grantLost) clearIdentityState();
+    }
     if (connected) {
       const activeGeneration = generation;
       view.screen = TAB_SCREENS.has(view.screen) ? view.screen : "workspace";
@@ -733,7 +786,7 @@
       }
       startPoll();
     } else {
-      stopPoll();
+      if (mode === "paired" && !["revoked", "unknown", "expired"].includes(pairState)) startPoll(); else stopPoll();
       view.screen = "connect";
     }
     render({ force: true });
@@ -757,12 +810,12 @@
     }
   }
 
-  async function handleConnect() {
+  async function handleConnect(action = "connect") {
     if (connecting) return;
     connecting = true;
     mutationError = "";
     try {
-      const session = await bridge("connect");
+      const session = await bridge(action);
       await applySession(session);
       if (!connected) return;
       announce("Connected");
@@ -822,6 +875,7 @@
         { screen: "run", tab: "activity", agentId, runId: run.id, origin: "activity" },
         "Run queued",
       );
+      await acknowledge(run);
       try {
         await fetchEvents(run.id);
         if (activeGeneration !== generation) return;
@@ -850,10 +904,11 @@
     try {
       await fetchEvents(job.runId);
       if (activeGeneration !== generation) return;
-      const state = runById(job.runId)?.state;
+      const run = runById(job.runId);
+      const state = run?.state;
       const available = job.kind === "approval"
-        ? state === "waiting_approval" && pendingApprovals.has(job.approvalId)
-        : ["running", "waiting_input"].includes(state);
+        ? allowed(run, "canDecide") && state === "waiting_approval" && pendingApprovals.has(job.approvalId)
+        : allowed(run, "canSteer") && ["running", "waiting_input"].includes(state);
       if (!available) throw new Error("This action is no longer available. Check the run thread.");
       job.after = eventCursors.get(job.runId) || 0;
       const ack = await bridge(job.kind, { id: job.runId, ...request });
@@ -863,6 +918,7 @@
       if (activeGeneration !== generation) return;
       awaiting.set(job.runId, job);
       announce("Waiting for worker confirmation");
+      await acknowledge(ack);
       await fetchEvents(job.runId);
     } catch (error) {
       if (activeGeneration === generation) mutationError = error.message;
@@ -875,13 +931,13 @@
     const field = form.querySelector("[data-draft]");
     const run = runById(view.runId);
     const text = field?.value.trim();
-    if (!run || !text || !isHermes(run.agent_id) || !["running", "waiting_input"].includes(run.state)) return;
+    if (!run || !text || !allowed(run, "canSteer") || !["running", "waiting_input"].includes(run.state)) return;
     return submitControl({ kind:"steer", runId:run.id, key:field.dataset.draft, text }, { text });
   }
 
   async function submitApproval(decision) {
     const request = pendingApprovals.get(view.approvalId);
-    if (!request || runById(request.runId)?.state !== "waiting_approval" || !isHermes(request.agentId)) return;
+    if (!request || runById(request.runId)?.state !== "waiting_approval" || !allowed(runById(request.runId), "canDecide")) return;
     const { runId, approvalId } = request;
     return submitControl({ kind:"approval", runId, approvalId, decision }, { approvalId, decision });
   }
@@ -932,14 +988,15 @@
     }
     if (btn.dataset.approval) return openApproval(btn.dataset.approval);
     switch (btn.dataset.act) {
+      case "pair":
       case "connect":
-        handleConnect().catch(() => {});
+        handleConnect(btn.dataset.act).catch(() => {});
         break;
       case "disconnect":
         handleDisconnect().catch(() => {});
         break;
       case "connection":
-        if (!connected) return handleConnect();
+        if (!connected) return mode === "paired" ? poll() : navigate({ screen: "connect" });
         if (view.screen === "connection") goBack();
         else {
           returnFromConnection = { ...view };
@@ -1004,7 +1061,7 @@
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && connected) {
+    if (document.visibilityState === "visible" && (connected || mode === "paired")) {
       startPoll();
       poll().catch(() => {});
       return;

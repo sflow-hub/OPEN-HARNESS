@@ -596,10 +596,29 @@ async fn stop_all(State(app): State<App>) -> Reply {
 async fn stop_agent(State(app): State<App>, Path(agent): Path<String>) -> Reply {
     stop_many(&app, Some(&agent))
 }
+/// The active worker binding for a run: (machine, command, agent, saved harness).
+pub(crate) fn control_target(
+    db: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<(String, String, String, String)>> {
+    db.query_row("SELECT b.machine_id,b.command_id,r.agent_id,coalesce(json_extract(p.json,'$.harness'),'hermes') FROM native_run_bindings b JOIN runs r ON r.id=b.run_id JOIN run_profiles p ON p.run_id=b.run_id WHERE b.run_id=? AND b.stopping=0 AND r.state IN ('running','waiting_approval','waiting_input')",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()
+}
 fn control(app: &App, key: &str, kind: &str, v: &Value) -> Reply {
     let db = app.lock();
     let tx = db.unchecked_transaction()?;
-    let (machine,cmd,agent,harness):(String,String,String,String)=tx.query_row("SELECT b.machine_id,b.command_id,r.agent_id,coalesce(json_extract(p.json,'$.harness'),'hermes') FROM native_run_bindings b JOIN runs r ON r.id=b.run_id JOIN run_profiles p ON p.run_id=b.run_id WHERE b.run_id=? AND b.stopping=0 AND r.state IN ('running','waiting_approval','waiting_input')",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or_else(||ApiError::conflict("Run is not active."))?;
+    let out = control_in(&tx, key, kind, v)?;
+    tx.commit()?;
+    Ok(Json(out))
+}
+/// Queue a steer or approval command inside the caller's transaction; the caller commits.
+pub(crate) fn control_in(
+    tx: &Connection,
+    key: &str,
+    kind: &str,
+    v: &Value,
+) -> Result<Value, ApiError> {
+    let (machine, cmd, agent, harness) =
+        control_target(tx, key)?.ok_or_else(|| ApiError::conflict("Run is not active."))?;
     if harness != "hermes" {
         return Err(ApiError::conflict(
             "This harness accepts new messages after the current turn finishes.",
@@ -632,9 +651,8 @@ fn control(app: &App, key: &str, kind: &str, v: &Value) -> Reply {
                 .ok_or_else(|| ApiError::bad("Enter a message."))?
         );
     }
-    machines::enqueue(&tx, &machine, Some(&agent), kind, &payload)?;
-    tx.commit()?;
-    Ok(Json(json!({"ok":true,"pending":true})))
+    machines::enqueue(tx, &machine, Some(&agent), kind, &payload)?;
+    Ok(json!({"ok":true,"pending":true}))
 }
 async fn steer(State(app): State<App>, Path(key): Path<String>, Json(v): Json<Value>) -> Reply {
     control(&app, &key, "steer", &v)

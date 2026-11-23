@@ -1,0 +1,21 @@
+[package]
+name = "open-harness-phone-link"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[lib]
+name = "oh_phone"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+iroh = "=1.5.0"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time"] }
+
+[profile.release]
+strip = true

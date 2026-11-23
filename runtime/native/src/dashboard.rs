@@ -9,6 +9,7 @@ mod html;
 mod jobs;
 mod machines;
 mod memory;
+mod phone;
 mod profile;
 mod routines;
 mod skills;
@@ -87,6 +88,12 @@ pub fn router() -> Router<App> {
         .route("/ui/machines/reconnect", post(machines::reconnect))
         .route("/ui/machines/revoke", post(machines::revoke))
         .route("/ui/machines/transfer", post(machines::transfer))
+        .route("/ui/phone", get(phone::get))
+        .route("/ui/phone/enable", post(phone::enable))
+        .route("/ui/phone/disable", post(phone::disable))
+        .route("/ui/phone/invite", post(phone::invite))
+        .route("/ui/phone/confirm", post(phone::confirm))
+        .route("/ui/phone/revoke", post(phone::revoke))
 }
 
 async fn css() -> impl IntoResponse {

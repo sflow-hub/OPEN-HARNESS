@@ -6,6 +6,10 @@ Open Harness is a local-first workspace for named agents. One Rust executable se
 
 Each agent selects **Hermes**, **Claude Code**, **Codex**, **OpenCode**, **Pi**, or **OpenHands**. Local and paired workers use the same adapters. A run receives piped input and output, its saved profile revision, an explicit tool policy, and its own container. Each agent keeps private files across runs. Profiles can also mount selected folders. The native service converts earlier desktop and direct-access profiles to headless container settings.
 
+### Pair an iPhone
+
+The paired iPhone app can follow runs, send tasks and check existing workers over cellular or Wi-Fi. Turn on **More → Remote Access** in the native dashboard, scan an invitation and confirm the phone fingerprint. This optional feature uses a bundled Iroh helper. [iPhone and desktop pilot instructions](iphone/README.md)
+
 ### Run the native application
 
 Use Linux or macOS with Rust 1.89 or later, a C toolchain, Make, Perl, and a running Docker-compatible engine. On Windows, use a Linux distribution under WSL2. Run the service as the account that owns its state directory.

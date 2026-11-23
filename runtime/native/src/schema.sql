@@ -78,3 +78,18 @@ pairing_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS native_legacy_leases (
     run_id TEXT PRIMARY KEY, command_id TEXT UNIQUE NOT NULL
 );
+CREATE TABLE IF NOT EXISTS phone_settings (
+  id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS phone_invitations (
+  digest TEXT PRIMARY KEY, expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS phone_peers (
+  peer TEXT PRIMARY KEY CHECK(length(peer)=64), name TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','paired','revoked')), invite_digest TEXT,
+  created_at TEXT NOT NULL, confirmed_at TEXT, revoked_at TEXT, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS phone_receipts (
+  peer TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL, body_digest TEXT NOT NULL,
+  response_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(peer, request_id)
+);

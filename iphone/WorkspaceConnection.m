@@ -34,7 +34,7 @@ static BOOL validIdentifier(NSString *value) {
 }
 
 - (NSDictionary *)status {
-    return @{@"connected": @(self.verified), @"host": self.verified ? self.origin.absoluteString : @""};
+    return @{@"mode": @"https", @"connected": @(self.verified), @"host": self.verified ? self.origin.absoluteString : @""};
 }
 
 - (void)disconnect {

@@ -1,11 +1,14 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import "WorkspaceConnection.h"
+#import "PairedPhone.h"
+#import "InvitationScanner.h"
 
 @interface HarnessViewController : UIViewController <WKNavigationDelegate, WKScriptMessageHandlerWithReply>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) NSURL *page;
 @property (nonatomic, strong) WorkspaceConnection *workspace;
+@property (nonatomic, strong) PairedPhone *phone;
 @end
 
 @implementation HarnessViewController
@@ -13,6 +16,7 @@
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.workspace = [WorkspaceConnection new];
+    self.phone = [PairedPhone new];
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [config.userContentController addScriptMessageHandlerWithReply:self contentWorld:WKContentWorld.pageWorld name:@"harness"];
@@ -53,14 +57,22 @@
     if (message.webView != self.web || !message.frameInfo.isMainFrame || ![self isAppPage:message.frameInfo.request.URL] ||
         ![message.body isKindOfClass:NSDictionary.class]) { reply(nil, @"Unknown app view."); return; }
     id action = message.body[@"action"];
-    if ([action isEqual:@"session"]) { reply(self.workspace.status, nil); }
+    if ([action isEqual:@"session"]) {
+        if(self.phone.remembered) [self.phone session:reply]; else reply(self.workspace.status, nil);
+    } else if ([action isEqual:@"pair"]) {
+        if(self.phone.remembered || [self.workspace.status[@"connected"] boolValue] || self.presentedViewController){reply(nil,@"Disconnect the current workspace first.");return;}
+        InvitationScanner *scanner=[InvitationScanner new];scanner.modalPresentationStyle=UIModalPresentationFullScreen;
+        scanner.finish=^(NSString *value){if(value)[self.phone pair:value reply:reply];else reply(nil,@"Pairing cancelled.");};
+        [self presentViewController:scanner animated:YES completion:nil];
+    }
     else if ([action isEqual:@"connect"]) { [self askToConnect:reply]; }
-    else if ([action isEqual:@"disconnect"]) { [self.workspace disconnect]; reply(self.workspace.status, nil); }
+    else if ([action isEqual:@"disconnect"]) { if(self.phone.remembered) [self.phone forget:reply]; else { [self.workspace disconnect]; reply(self.workspace.status, nil); } }
+    else if(self.phone.remembered){[self.phone perform:message.body reply:reply];}
     else { [self.workspace perform:message.body reply:reply]; }
 }
 
 - (void)askToConnect:(OHReply)reply {
-    if (self.presentedViewController || [self.workspace.status[@"connected"] boolValue]) {
+    if (self.phone.remembered || self.presentedViewController || [self.workspace.status[@"connected"] boolValue]) {
         reply(nil, @"Disconnect the current session before connecting again."); return;
     }
     UIAlertController *form = [UIAlertController alertControllerWithTitle:@"Connect to Open Harness"

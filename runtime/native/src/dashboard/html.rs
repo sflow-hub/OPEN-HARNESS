@@ -34,6 +34,7 @@ const MORE: &[(&str, &str)] = &[
     ("skills", "Skills"),
     ("credentials", "Credentials"),
     ("machines", "Machines"),
+    ("phone", "Remote Access"),
 ];
 
 pub struct Page {

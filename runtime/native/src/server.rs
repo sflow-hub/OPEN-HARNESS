@@ -350,6 +350,7 @@ pub async fn serve(path: &Path, bind: IpAddr, port: u16) -> Result<()> {
             .into_future(),
         );
     }
+    let phone_link = tokio::spawn(crate::phone_host::supervise(app.clone(), done.clone()));
     let worker = tokio::spawn(worker_loop(app.clone(), done.clone()));
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -370,6 +371,7 @@ pub async fn serve(path: &Path, bind: IpAddr, port: u16) -> Result<()> {
     }
     app.shutdown.send_replace(true);
     worker.await?;
+    phone_link.await?;
     http_end.send_replace(true);
     while let Some(result) = servers.join_next().await {
         result??;

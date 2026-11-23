@@ -14,9 +14,11 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/open-harness-iphone.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Payload/OpenHarness.app"
 mkdir -p "$app/web" "$(dirname "$dest")"
-xcrun clang -target arm64-apple-ios16.0 -isysroot "$sdk" -fobjc-arc -fblocks -fno-autolink \
-    -Os -Wall -Werror "$src/main.m" "$src/WorkspaceConnection.m" \
-    -framework Foundation -framework UIKit -framework WebKit -framework CoreGraphics -o "$app/OpenHarness"
+lib=${OH_PHONE_LIB:-"$src/vendor/liboh_phone.a"}
+if [ ! -f "$lib" ]; then "$src/build-phone-link.sh"; fi
+xcrun clang -target arm64-apple-ios17.5 -isysroot "$sdk" -fobjc-arc -fblocks -fno-autolink \
+    -Os -Wall -Werror "$src/main.m" "$src/WorkspaceConnection.m" "$src/PairedPhone.m" "$src/InvitationScanner.m" "$lib" \
+    -Wl,-dead_strip -lresolv -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -framework QuartzCore -framework CoreMedia -framework Foundation -framework UIKit -framework WebKit -framework CoreGraphics -o "$app/OpenHarness"
 cp "$src/Info.plist" "$app/Info.plist"
 plutil -replace CFBundleIdentifier -string org.openharness.remote "$app/Info.plist"
 plutil -convert binary1 "$app/Info.plist"

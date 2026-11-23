@@ -30,7 +30,7 @@ pub const LOCAL: &str = "machine-local";
 pub fn physical(machine: &str) -> &str {
     if machine == "local" { LOCAL } else { machine }
 }
-fn public(machine: &str) -> &str {
+pub fn public(machine: &str) -> &str {
     if machine == LOCAL { "local" } else { machine }
 }
 fn stamp(seconds: i64) -> String {

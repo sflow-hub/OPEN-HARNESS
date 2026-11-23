@@ -1,5 +1,11 @@
 # Runtime verification
 
+## Native phone pilot (2026-11-23 UTC)
+
+On an Apple silicon Mac, Apple Vision decoded the dashboard QR. A host build of the iPhone transport paired with the release coordinator, required desktop confirmation, recovered its grant after restart and lost access upon revocation. A relay-only test client disabled direct networking and checked its selected path on every request. A separately registered worker process completed a phone-submitted task with the mock harness and returned the completion event. Replaying the same request after restart produced one run. The shipping client also recovered on the same handle after two transport failures.
+
+The arm64 iOS 17.5 IPA passed signature and bundle verification. The extracted Xcode kit rebuilt a device IPA, and the Mac ZIP launcher started and stopped a fresh workspace. Testing used host networking and WebKit. Physical iPhone signing, camera use, cellular handover and a paid model run remain unverified in this pass.
+
 ## Linux default browser from the native desktop (2026-11-17 UTC)
 
 An Ubuntu 24.04 ARM64 guest downloaded the `main` source ZIP at
