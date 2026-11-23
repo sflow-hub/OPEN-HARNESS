@@ -12,3 +12,4 @@ export default defineConfig({
       ? { executablePath: process.env.OPEN_HARNESS_TEST_CHROMIUM } : {},
   },
 });
+
