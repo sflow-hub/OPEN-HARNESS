@@ -202,11 +202,31 @@ pub fn harness_options(selected: &str) -> String {
         .map(|harness| {
             option(
                 harness.id,
-                harness.name,
+                if harness.id == "codex" {
+                    "Codex (ChatGPT or API)"
+                } else {
+                    harness.name
+                },
                 selected == harness.id || (selected.is_empty() && harness.id == "hermes"),
             )
         })
         .collect()
+}
+
+pub fn billing_field(selected: &str) -> String {
+    format!(
+        r#"<label class="codex-billing">Billing <select name="modelAuth">{}{}</select></label>"#,
+        option(
+            "configured",
+            "Configured API credential",
+            selected != "chatgpt-plan"
+        ),
+        option(
+            "chatgpt-plan",
+            "ChatGPT plan (OAuth)",
+            selected == "chatgpt-plan"
+        ),
+    )
 }
 
 pub async fn model_connection_options(app: &crate::App) -> String {

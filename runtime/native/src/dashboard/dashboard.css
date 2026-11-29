@@ -241,6 +241,11 @@ input, textarea, select {
 }
 input[type=checkbox], input[type=radio] { width: auto; accent-color: var(--accent); }
 textarea { resize: vertical; }
+form:not(:has(select[name="harness"] option[value="codex"]:checked)) .codex-billing,
+form:not(:has(select[name="harness"] option[value="codex"]:checked):has(select[name="modelAuth"] option[value="chatgpt-plan"]:checked)) .plan-setup-help,
+form:has(select[name="harness"] option[value="codex"]:checked):has(select[name="modelAuth"] option[value="chatgpt-plan"]:checked) .api-model-field {
+  display: none;
+}
 .card details[open] > label { margin-top: 12px; }
 .list { list-style: none; margin: 10px 0; padding: 0; }
 .list li, .list .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

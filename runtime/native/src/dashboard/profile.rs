@@ -184,7 +184,7 @@ pub async fn view(
             )
         })
         .unwrap_or_default();
-    let billing_html = billing_fields(&d.harness, model_auth);
+    let billing_html = html::billing_field(model_auth);
     let worker_grant_html = worker_grant_fields(&d.harness, worker_launch);
     let plan_disclosure = if model_auth == "chatgpt-plan" {
         r#"<p class="notice" role="status">ChatGPT plan usage applies to this agent's manual runs, schedules, and handoffs. Sign in on the assigned computer so those triggers can use the plan allowance. <a class="subtle" href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener">Manage ChatGPT usage</a></p>"#.into()
@@ -197,7 +197,7 @@ pub async fn view(
         String::new()
     };
     let worker_commands_html = if worker_launch && !agent.is_empty() {
-        worker_commands(agent, &d.harness, model_auth)
+        worker_commands(app, agent, &d)
     } else {
         String::new()
     };
@@ -266,11 +266,11 @@ pub async fn view(
         <label class="check"><input type="checkbox" name="promptEnabled" value="1"{prompt_on} /> Prompt enabled</label>
         {billing}
         {plan_disclosure}
-        <label class="check"><input type="checkbox" name="inherit" value="1"{inherit_on} /> Inherit workspace model</label>
-        <label>Provider <input name="provider" list="model-providers" value="{provider}" /></label>
+        <label class="check api-model-field"><input type="checkbox" name="inherit" value="1"{inherit_on} /> Inherit workspace model</label>
+        <label class="api-model-field">Provider <input name="provider" list="model-providers" value="{provider}" /></label>
         <label>Model <input name="model" value="{model}" /></label>
-        <label>Credential ref <input name="credentialRef" list="model-credentials" autocomplete="off" value="{cred}" /></label>
-        <label>Base URL <input name="baseUrl" autocomplete="off" value="{base}" /></label>
+        <label class="api-model-field">Credential ref <input name="credentialRef" list="model-credentials" autocomplete="off" value="{cred}" /></label>
+        <label class="api-model-field">Base URL <input name="baseUrl" autocomplete="off" value="{base}" /></label>
         {worker_grant}
         {worker_status}
         {worker_commands}
@@ -804,7 +804,7 @@ fn fields(pairs: &[(String, String)], name: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_model_auth(harness: &str, auth: &str) -> &'static str {
+pub(super) fn normalize_model_auth(harness: &str, auth: &str) -> &'static str {
     if harness.trim() == "codex" && auth.trim() == "chatgpt-plan" {
         "chatgpt-plan"
     } else {
@@ -828,32 +828,6 @@ fn normalize_draft_for_auth(draft: &mut Draft, prior_auth: Option<&str>) {
         draft.credential_ref = "OPENAI_API_KEY".into();
     }
     draft.model_auth = auth;
-}
-
-fn billing_fields(harness: &str, model_auth: &str) -> String {
-    if harness.trim() != "codex" {
-        // Non-Codex agents keep configured billing; no ChatGPT-plan select.
-        return r#"<input type="hidden" name="modelAuth" value="configured" />"#.into();
-    }
-    format!(
-        r#"<label>Billing
-            <select name="modelAuth">
-              <option value="configured"{configured}>Configured API credential</option>
-              <option value="chatgpt-plan"{plan}>ChatGPT plan</option>
-            </select>
-          </label>
-          <p class="muted">ChatGPT plan uses an explicit OpenAI model on the official endpoint with an empty API credential.</p>"#,
-        configured = if model_auth != "chatgpt-plan" {
-            " selected"
-        } else {
-            ""
-        },
-        plan = if model_auth == "chatgpt-plan" {
-            " selected"
-        } else {
-            ""
-        },
-    )
 }
 
 fn worker_grant_fields(harness: &str, worker_launch: bool) -> String {
@@ -894,15 +868,27 @@ fn worker_access_status(access: &Value, auth: &str) -> String {
     )
 }
 
-fn worker_commands(agent: &str, harness: &str, model_auth: &str) -> String {
-    let mut lines = vec![format!("open-harness worker status --agent {agent}")];
-    let help = if harness == "claude-code" {
-        lines.push(format!("open-harness worker terminal --agent {agent}"));
+fn worker_commands(app: &App, agent: &str, draft: &Draft) -> String {
+    // Finder launches the bundled coordinator outside PATH and uses its own state directory.
+    let mut command = "open-harness".to_owned();
+    if crate::machines::physical(&draft.machine_id) == crate::machines::LOCAL
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let quote = |path: &std::path::Path| {
+            format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+        };
+        command = format!("{} --state-dir {}", quote(&exe), quote(&app.root));
+    }
+    let mut lines = vec![format!("{command} worker status --agent {agent}")];
+    let help = if draft.harness == "claude-code" {
+        lines.push(format!("{command} worker terminal --agent {agent}"));
         "Sign in inside Claude Code. Repeat the terminal command after an SSH disconnect to reattach. Use /logout inside Claude Code to sign out."
-    } else if harness == "codex" && model_auth == "chatgpt-plan" {
-        lines.push(format!("open-harness worker login --agent {agent}"));
-        lines.push(format!(r#"open-harness worker run --agent {agent} --wait "Review the files in this workspace.""#));
-        lines.push(format!("open-harness worker logout --agent {agent}"));
+    } else if draft.harness == "codex" && draft.model_auth == "chatgpt-plan" {
+        lines.push(format!("{command} worker login --agent {agent}"));
+        lines.push(format!(
+            r#"{command} worker run --agent {agent} --wait "Reply with hello.""#
+        ));
+        lines.push(format!("{command} worker logout --agent {agent}"));
         "Open a terminal on the assigned computer or connect with SSH."
     } else {
         "Select ChatGPT plan to start Codex runs from the worker terminal."

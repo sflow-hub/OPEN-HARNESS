@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ let root: string;
 let base: string;
 
 test.beforeAll(async () => {
-  root = await mkdtemp(join(tmpdir(), 'open-harness-worker-launch-'));
+  root = await mkdtemp(join(tmpdir(), "open-harness worker's test-"));
   const binary = process.env.OPEN_HARNESS_TEST_NATIVE_BINARY || resolve('target/debug/open-harness');
   coordinator = spawn(binary, ['serve', '--port', '0', '--bind', '127.0.0.1', '--state-dir', root], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -36,6 +36,41 @@ test.afterAll(async () => {
     await closed;
   }
   if (root) await rm(root, { recursive: true, force: true });
+});
+
+test('create a Codex agent with ChatGPT OAuth and complete worker setup from its profile', async ({ page }) => {
+  await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
+  const create = page.locator('form[action="/ui/agents/create"]');
+  await create.getByLabel('Name', { exact: true }).fill('Chat tester');
+  await expect(create.getByLabel('Billing')).toBeHidden();
+  await create.getByLabel('Harness').selectOption('codex');
+  await create.getByText('Model connection', { exact: true }).click();
+  await create.getByLabel('Credential ref').fill('OLD_KEY');
+  await create.getByLabel('Base URL').fill('https://model.invalid');
+  await create.getByLabel('Billing').selectOption({ label: 'ChatGPT plan (OAuth)' });
+  await expect(create.getByLabel('Credential ref')).toBeHidden();
+  await expect(create.getByLabel('Base URL')).toBeHidden();
+  await create.getByRole('button', { name: 'Create agent' }).click();
+
+  const profile = page.locator('form[action="/ui/profile/agent"]');
+  const agent = await profile.locator('[name="agentId"]').inputValue();
+  await expect(profile.getByLabel('Name', { exact: true })).toHaveValue('Chat tester');
+  await expect(profile.getByLabel('Billing')).toHaveValue('chatgpt-plan');
+  await expect(profile.getByLabel('Model', { exact: true })).toHaveValue(/.+/);
+  await expect(profile.getByLabel('Provider')).toHaveValue('openai');
+  await expect(profile.getByLabel('Credential ref')).toHaveValue('');
+  await expect(profile.getByLabel('Base URL')).toHaveValue('');
+  await expect(profile.getByLabel(/Allow launches from the assigned worker/)).not.toBeChecked();
+  await profile.getByLabel(/Allow launches from the assigned worker/).check();
+  await profile.getByRole('button', { name: 'Save profile' }).click();
+  const commands = await profile.locator('pre.log').innerText();
+  expect(commands).toContain('worker login --agent ' + agent);
+  const statusCommand = commands.split('\n').find(line => line.endsWith('worker status --agent ' + agent))!;
+  await expect.poll(() => {
+    const result = execFileSync('/bin/sh', ['-c', statusCommand], { encoding: 'utf8' });
+    return JSON.parse(result).signIn.state;
+  }).toBe('signedOut');
 });
 
 test('Codex profile exposes ChatGPT plan billing, worker launch, and commands', async ({ page }) => {
@@ -68,10 +103,10 @@ test('Codex profile exposes ChatGPT plan billing, worker launch, and commands', 
   );
   await expect(page.getByText(/Assigned worker/)).toBeVisible();
   const commands = page.locator('pre.log');
-  await expect(commands).toContainText('open-harness worker login --agent planner');
-  await expect(commands).toContainText('open-harness worker status --agent planner');
-  await expect(commands).toContainText('open-harness worker logout --agent planner');
-  await expect(commands).toContainText('open-harness worker run --agent planner');
+  await expect(commands).toContainText('worker login --agent planner');
+  await expect(commands).toContainText('worker status --agent planner');
+  await expect(commands).toContainText('worker logout --agent planner');
+  await expect(commands).toContainText('worker run --agent planner');
 });
 
 test('non-Codex profiles keep configured billing without a plan select', async ({ page }) => {
@@ -86,11 +121,11 @@ test('non-Codex profiles keep configured billing without a plan select', async (
 
   await page.goto(base + '/ui/profile?agent=researcher');
   const form = page.locator('form[action="/ui/profile/agent"]');
-  await expect(form.locator('select[name="modelAuth"]')).toHaveCount(0);
-  await expect(form.locator('input[name="modelAuth"][type="hidden"]')).toHaveAttribute(
-    'value',
-    'configured',
-  );
+  await expect(form.getByLabel('Billing')).toBeHidden();
+  await expect(form.getByLabel('Billing')).toHaveValue('configured');
+  await form.getByLabel('Harness').selectOption('codex');
+  await expect(form.getByLabel('Billing')).toBeVisible();
+  await form.getByLabel('Harness').selectOption('hermes');
   await expect(form.getByLabel(/Allow launches from the assigned worker/)).toHaveCount(0);
   await expect(page.getByText(/ChatGPT plan usage applies/)).toHaveCount(0);
 });
@@ -107,12 +142,12 @@ test('Claude Code worker launch surfaces the terminal command', async ({ page })
 
   await page.goto(base + '/ui/profile?agent=reviewer');
   const form = page.locator('form[action="/ui/profile/agent"]');
-  await expect(form.locator('select[name="modelAuth"]')).toHaveCount(0);
+  await expect(form.getByLabel('Billing')).toBeHidden();
   await form.getByLabel(/Allow launches from the assigned worker/).check();
   await form.getByRole('button', { name: 'Save profile' }).click();
   await expect(page.getByText('Profile saved.', { exact: true })).toBeVisible();
   const commands = page.locator('pre.log');
-  await expect(commands).not.toContainText('open-harness worker login --agent reviewer');
-  await expect(commands).toContainText('open-harness worker terminal --agent reviewer');
-  await expect(commands).not.toContainText('open-harness worker run --agent reviewer');
+  await expect(commands).not.toContainText('worker login --agent reviewer');
+  await expect(commands).toContainText('worker terminal --agent reviewer');
+  await expect(commands).not.toContainText('worker run --agent reviewer');
 });

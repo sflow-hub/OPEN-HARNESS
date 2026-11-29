@@ -131,12 +131,14 @@ async fn create_view(
               <label>ID <input name="id" maxlength="80" placeholder="Optional" autocomplete="off" value="{id}" /></label>
             </div>
             <label>Harness <select name="harness" required>{harness}</select></label>
+            {billing}
+            <p class="muted plan-setup-help">After creation, enable worker launches in the profile to sign in with ChatGPT. This agent’s jobs, schedules, and handoffs will use your plan allowance.</p>
             <details{open}>
               <summary>Model connection</summary>
-              <label>Provider <input name="provider" list="model-providers" placeholder="Harness default" value="{provider}" /></label>
+              <label class="api-model-field">Provider <input name="provider" list="model-providers" placeholder="Harness default" value="{provider}" /></label>
               <label>Model ID <input name="model" placeholder="Harness default" autocomplete="off" value="{model}" /></label>
-              <label>Credential ref <input name="credentialRef" list="model-credentials" autocomplete="off" value="{credential}" /></label>
-              <label>Base URL <input name="baseUrl" autocomplete="off" value="{base_url}" /></label>
+              <label class="api-model-field">Credential ref <input name="credentialRef" list="model-credentials" autocomplete="off" value="{credential}" /></label>
+              <label class="api-model-field">Base URL <input name="baseUrl" autocomplete="off" value="{base_url}" /></label>
             </details>
             <div class="row"><button type="submit" class="primary">Create agent</button>
               <a class="subtle" href="/ui/agents">Cancel</a></div>
@@ -145,6 +147,7 @@ async fn create_view(
         </section>"#,
         csrf = html::csrf_field(&session),
         harness = html::harness_options(draft.map_or("hermes", |d| &d.harness)),
+        billing = html::billing_field(draft.map_or("configured", |d| &d.model_auth)),
         name = html::attr(draft.map_or("", |d| &d.name)),
         id = html::attr(draft.map_or("", |d| &d.id)),
         provider = html::attr(draft.map_or("", |d| &d.provider)),
@@ -188,6 +191,8 @@ pub struct CreateForm {
     #[serde(default)]
     pub id: String,
     pub harness: String,
+    #[serde(default, rename = "modelAuth")]
+    pub model_auth: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -209,7 +214,9 @@ pub async fn create(
     if let Err((_, msg)) = auth::require_mutation(&headers, &session, &form.csrf) {
         return Redirect::to(&auth::flash_err("/ui/agents", &msg)).into_response();
     }
+    let model_auth = super::profile::normalize_model_auth(&form.harness, &form.model_auth);
     let mut payload = json!({
+        "modelAuth": model_auth,
         "name": form.name.trim(),
         "harness": form.harness.trim(),
     });
@@ -218,14 +225,18 @@ pub async fn create(
         payload["id"] = json!(id);
     }
     let mut model = serde_json::Map::new();
-    for (key, value) in [
-        ("model", form.model.trim()),
-        ("provider", form.provider.trim()),
-        ("credentialRef", form.credential_ref.trim()),
-        ("baseUrl", form.base_url.trim()),
-    ] {
-        if !value.is_empty() {
-            model.insert(key.to_owned(), json!(value));
+    if !form.model.trim().is_empty() {
+        model.insert("model".into(), json!(form.model.trim()));
+    }
+    if model_auth != "chatgpt-plan" {
+        for (key, value) in [
+            ("provider", form.provider.trim()),
+            ("credentialRef", form.credential_ref.trim()),
+            ("baseUrl", form.base_url.trim()),
+        ] {
+            if !value.is_empty() {
+                model.insert(key.to_owned(), json!(value));
+            }
         }
     }
     let message = if model.contains_key("provider") && !model.contains_key("model") {
@@ -235,6 +246,11 @@ pub async fn create(
             payload["model"] = model.into();
         }
         match api::call(&app, Call::CreateAgent, Some(payload)).await {
+            Ok(agent) if model_auth == "chatgpt-plan" => {
+                let id = agent["id"].as_str().unwrap_or("");
+                let dest = format!("/ui/profile?agent={}", auth::enc_query(id));
+                return Redirect::to(&auth::flash_ok(&dest, "Agent created. To sign in with ChatGPT, select Allow launches from the assigned worker and save the profile.")).into_response();
+            }
             Ok(_) => {
                 return Redirect::to(&auth::flash_ok("/ui/agents", "Agent created."))
                     .into_response();
