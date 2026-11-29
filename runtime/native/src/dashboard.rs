@@ -29,6 +29,7 @@ pub fn router() -> Router<App> {
     Router::new()
         .route("/", get(entry).post(sign_in))
         .route("/assets/dashboard.css", get(css))
+        .route("/assets/credentials.js", get(credentials_js))
         .route("/ui/signout", post(sign_out))
         .route("/ui/agents", get(agents::get))
         .route("/ui/agents/create", post(agents::create))
@@ -93,6 +94,13 @@ async fn css() -> impl IntoResponse {
     html::asset(
         "text/css; charset=utf-8",
         include_str!("dashboard/dashboard.css"),
+    )
+}
+
+async fn credentials_js() -> impl IntoResponse {
+    html::asset(
+        "text/javascript; charset=utf-8",
+        include_str!("dashboard/credentials.js"),
     )
 }
 

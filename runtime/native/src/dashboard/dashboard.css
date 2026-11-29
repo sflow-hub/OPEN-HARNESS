@@ -168,3 +168,10 @@ main { padding: 24px 22px 48px; max-width: 1180px; margin: 0 auto; }
   main { padding: 16px 14px 36px; }
   .panel h1 { font-size: 22px; }
 }
+
+.credential-flow { margin-top: 16px; }
+.credential-flow .step { margin: 0; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.credential-flow .card h2 { margin: 0; }
+.credential-flow .card p { margin: 0; }
+.credential-picker > button { justify-self: start; }
+.credential-details { border-color: var(--accent); }
