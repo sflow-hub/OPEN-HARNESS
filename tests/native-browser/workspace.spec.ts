@@ -50,6 +50,7 @@ test('submit jobs and reopen results with JavaScript disabled', async ({ page, c
     ['Builder', 'builder', 'codex', 'Codex'],
   ] as const;
   for (const [agent, id, harness] of agents) {
+    await page.getByRole('link', { name: 'New agent' }).click();
     const form = page.locator('form[action="/ui/agents/create"]');
     await form.getByLabel('Name', { exact: true }).fill(agent);
     await form.getByLabel('ID', { exact: true }).fill(id);
@@ -97,6 +98,7 @@ test('configure new headless harnesses and model connections with JavaScript dis
     ['OpenHands', 'openhands', 'openrouter'],
   ];
   for (const [name, harness, provider] of harnesses) {
+    await page.getByRole('link', { name: 'New agent' }).click();
     await form.getByLabel('Name', { exact: true }).fill(name + ' Agent');
     await form.getByLabel('ID', { exact: true }).fill(harness + '-agent');
     await form.getByLabel('Harness').selectOption(harness);
@@ -109,7 +111,8 @@ test('configure new headless harnesses and model connections with JavaScript dis
     }
     await form.getByRole('button', { name: 'Create agent' }).click();
     await expect(page.getByText('Agent created.', { exact: true })).toBeVisible();
-    await expect(page.getByText(harness + '-agent · ' + name, { exact: true })).toBeVisible();
+    const row = page.getByRole('row').filter({ has: page.getByText(harness + '-agent', { exact: true }) });
+    await expect(row.getByRole('cell', { name, exact: true })).toBeVisible();
   }
 
   await page.goto(base + '/ui/profile?agent=openhands-agent');
@@ -133,6 +136,7 @@ test('configure new headless harnesses and model connections with JavaScript dis
 
 test('persist memory, skills and private files for the selected agent', async ({ page }) => {
   await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
   const create = page.locator('form[action="/ui/agents/create"]');
   await create.getByLabel('Name', { exact: true }).fill('Writer');
   await create.getByLabel('ID', { exact: true }).fill('writer');
@@ -189,4 +193,33 @@ test('upload and download the original bytes from the jobs workspace', async ({ 
   const chunks = [];
   for await (const bytes of await download.createReadStream()) chunks.push(bytes);
   expect(Buffer.concat(chunks)).toEqual(original);
+});
+
+test('use the directory and secondary navigation on a narrow screen without JavaScript', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
+  await page.getByRole('link', { name: 'Cancel' }).click();
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+
+  await page.getByRole('link', { name: 'New agent' }).click();
+  await page.getByLabel('Name', { exact: true }).fill('Mobile planner');
+  await page.getByLabel('ID', { exact: true }).fill('mobile-planner');
+  await page.getByText('Model connection', { exact: true }).click();
+  await page.getByLabel('Provider', { exact: true }).fill('openai');
+  await page.getByRole('button', { name: 'Create agent' }).click();
+  await expect(page.getByRole('status')).toContainText('Enter a model ID');
+  await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Mobile planner');
+  await page.getByLabel('Provider', { exact: true }).fill('');
+  await page.getByRole('button', { name: 'Create agent' }).click();
+
+  const row = page.getByRole('row').filter({ hasText: 'Mobile planner' });
+  await row.getByRole('button', { name: 'Select', exact: true }).click();
+  await expect(row.getByText('Selected', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await row.getByRole('button', { name: 'Open jobs' }).click();
+  await expect(page.getByRole('combobox', { name: 'Agent', exact: true })).toHaveValue('mobile-planner');
+  await page.getByText('More', { exact: true }).click();
+  await page.getByRole('navigation').getByRole('link', { name: 'Files' }).click();
+  await expect(page.getByRole('heading', { name: 'Files', exact: true })).toBeVisible();
 });

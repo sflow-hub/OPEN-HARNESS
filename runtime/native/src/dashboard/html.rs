@@ -24,17 +24,15 @@ pub fn attr(s: &str) -> String {
     esc(s)
 }
 
-const TABS: &[(&str, &str)] = &[
-    ("agents", "Agents"),
-    ("jobs", "Jobs"),
+const PRIMARY: &[(&str, &str)] = &[("agents", "Agents"), ("jobs", "Jobs"), ("boards", "Boards")];
+const MORE: &[(&str, &str)] = &[
+    ("teams", "Teams"),
+    ("routines", "Routines"),
+    ("files", "Files"),
     ("profile", "Profile"),
     ("memory", "Memory"),
     ("skills", "Skills"),
     ("credentials", "Credentials"),
-    ("teams", "Teams"),
-    ("boards", "Boards"),
-    ("routines", "Routines"),
-    ("files", "Files"),
     ("machines", "Machines"),
 ];
 
@@ -48,14 +46,23 @@ pub struct Page {
     pub refresh: Option<u32>,
 }
 
+fn section_links(items: &[(&str, &str)], panel: &str) -> String {
+    items
+        .iter()
+        .map(|&(id, label)| {
+            let current = if id == panel {
+                r#" aria-current="page""#
+            } else {
+                ""
+            };
+            format!(r#"<a href="/ui/{id}"{current}>{label}</a>"#)
+        })
+        .collect()
+}
+
 pub fn page(p: Page) -> Html<String> {
-    let mut tabs = String::new();
-    for (id, label) in TABS {
-        let active = if *id == p.panel { " active" } else { "" };
-        tabs.push_str(&format!(
-            r#"<a class="tab{active}" href="/ui/{id}">{label}</a>"#
-        ));
-    }
+    let tabs = section_links(PRIMARY, p.panel);
+    let more = section_links(MORE, p.panel);
     let notice = p
         .notice
         .as_ref()
@@ -74,7 +81,7 @@ pub fn page(p: Page) -> Html<String> {
         .unwrap_or_default();
     let csrf = esc(&p.session.csrf);
     Html(format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -83,24 +90,30 @@ pub fn page(p: Page) -> Html<String> {
   <link rel="stylesheet" href="/assets/dashboard.css" />
   {refresh}
 </head>
-<body>
+<body class="workspace">
+  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
-    <div class="brand">
-      <strong>Open Harness</strong>
-      <span class="muted">{status}</span>
+    <div class="top-inner">
+      <a class="brand" href="/ui/agents"><span class="brand-mark" aria-hidden="true"><i></i></span>Open Harness</a>
+      <nav class="tabs" aria-label="Sections">
+        {tabs}
+        <details class="more"><summary>More</summary><div class="menu">{more}</div></details>
+      </nav>
     </div>
-    <nav class="tabs" aria-label="Sections">{tabs}</nav>
-    <form method="post" action="/ui/signout" class="row">
-      <input type="hidden" name="csrf" value="{csrf}" />
-      <button type="submit" class="subtle">Sign out</button>
-    </form>
   </header>
-  <main>
+  <main id="main">
     {notice}
     {body}
   </main>
+  <footer class="session">
+    <span class="session-status">{status}</span>
+    <form method="post" action="/ui/signout" class="inline">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <button type="submit">Sign out</button>
+    </form>
+  </footer>
 </body>
-</html>"#,
+</html>"##,
         title = esc(p.title),
         status = esc(&p.status),
         body = p.body,

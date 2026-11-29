@@ -40,6 +40,7 @@ test.afterAll(async () => {
 
 test('Codex profile exposes ChatGPT plan billing, worker launch, and commands', async ({ page }) => {
   await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
   const create = page.locator('form[action="/ui/agents/create"]');
   await create.getByLabel('Name', { exact: true }).fill('Planner');
   await create.getByLabel('ID', { exact: true }).fill('planner');
@@ -75,6 +76,7 @@ test('Codex profile exposes ChatGPT plan billing, worker launch, and commands', 
 
 test('non-Codex profiles keep configured billing without a plan select', async ({ page }) => {
   await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
   const create = page.locator('form[action="/ui/agents/create"]');
   await create.getByLabel('Name', { exact: true }).fill('Researcher');
   await create.getByLabel('ID', { exact: true }).fill('researcher');
@@ -95,6 +97,7 @@ test('non-Codex profiles keep configured billing without a plan select', async (
 
 test('Claude Code worker launch surfaces the terminal command', async ({ page }) => {
   await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
   const create = page.locator('form[action="/ui/agents/create"]');
   await create.getByLabel('Name', { exact: true }).fill('Reviewer');
   await create.getByLabel('ID', { exact: true }).fill('reviewer');
