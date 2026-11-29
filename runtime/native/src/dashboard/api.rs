@@ -80,6 +80,7 @@ pub enum Call<'a> {
     StartTask(&'a str),
     StopTask(&'a str),
     ApproveTask(&'a str),
+    MoveTask(&'a str),
     Routines,
     CreateRoutine,
     RunRoutine(&'a str),
@@ -218,6 +219,7 @@ fn route(call: &Call<'_>) -> Result<(Method, String), String> {
         Call::StartTask(a) => (Method::POST, format!("/v1/tasks/{}/start", id(a)?)),
         Call::StopTask(a) => (Method::POST, format!("/v1/tasks/{}/stop", id(a)?)),
         Call::ApproveTask(a) => (Method::POST, format!("/v1/tasks/{}/approve", id(a)?)),
+        Call::MoveTask(a) => (Method::POST, format!("/v1/tasks/{}/move", id(a)?)),
         Call::Routines => (Method::GET, "/v1/routines".into()),
         Call::CreateRoutine => (Method::POST, "/v1/routines".into()),
         Call::RunRoutine(a) => (Method::POST, format!("/v1/routines/{}/run", id(a)?)),
@@ -294,7 +296,8 @@ fn assert_whitelisted(method: &Method, path_and_query: &str) -> Result<(), Strin
         ("POST", p)
             if segs(p, &["v1", "tasks", "*", "start"])
                 || segs(p, &["v1", "tasks", "*", "stop"])
-                || segs(p, &["v1", "tasks", "*", "approve"]) =>
+                || segs(p, &["v1", "tasks", "*", "approve"])
+                || segs(p, &["v1", "tasks", "*", "move"]) =>
         {
             true
         }
