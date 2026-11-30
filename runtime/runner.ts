@@ -160,7 +160,8 @@ async function control(command: RunnerCommand) {
       // The coordinator always inlines the bundle with the command; there is no separate fetch.
       const bundle = command.payload.bundle;
       if (!bundle) throw new Error('This transfer arrived without its file bundle. Start the move again from Agent settings.');
-      const imported = importAgentFiles(stateRoot, command.agentId, bundle);
+      // Check desktop readiness before writing anything: a failed check used to leave the
+      // destination's files already overwritten while the transfer reported failure.
       if (profile?.computer.desktop !== 'none' && profile) {
         const check = { action: 'computer', desktop: profile.computer.desktop };
         const result = profile.computer.desktop === 'existing'
@@ -168,6 +169,7 @@ async function control(command: RunnerCommand) {
           : await runtimeProbe(ensureContainer(profile.id, stateRoot, profile.computer, command.payload.teamIds || [], () => busyAgents.has(profile.id)), check);
         if (!result.ok) throw new Error(String(result.message || 'Desktop control is not ready on the destination computer.'));
       }
+      const imported = importAgentFiles(stateRoot, command.agentId, bundle);
       await finish(command, { ...imported, validated: true }); return;
     }
     if (command.kind.startsWith('probe-')) {

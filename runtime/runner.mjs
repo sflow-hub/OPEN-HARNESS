@@ -1500,12 +1500,12 @@ async function control(command3) {
       if (profile) validateComputerTarget(profile, await capabilities(), Array.isArray(command3.payload.requiredSecrets) ? command3.payload.requiredSecrets.map(String) : [], (name) => runnerSecrets.has(name) || Boolean(process.env[name]));
       const bundle = command3.payload.bundle;
       if (!bundle) throw new Error("This transfer arrived without its file bundle. Start the move again from Agent settings.");
-      const imported = importAgentFiles(stateRoot, command3.agentId, bundle);
       if (profile?.computer.desktop !== "none" && profile) {
         const check = { action: "computer", desktop: profile.computer.desktop };
         const result = profile.computer.desktop === "existing" ? nativeRuntimeProbe(join5(stateRoot, "agents", profile.id, "profile"), check) : await runtimeProbe(ensureContainer(profile.id, stateRoot, profile.computer, command3.payload.teamIds || [], () => busyAgents.has(profile.id)), check);
         if (!result.ok) throw new Error(String(result.message || "Desktop control is not ready on the destination computer."));
       }
+      const imported = importAgentFiles(stateRoot, command3.agentId, bundle);
       await finish(command3, { ...imported, validated: true });
       return;
     }
