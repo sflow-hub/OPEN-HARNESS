@@ -32,7 +32,7 @@ export class Audit {
 
   record(input: AuditInput): AuditEvent {
     let detail = JSON.stringify(redact(input.detail ?? {})) ?? '{}';
-    if (detail.length > 4096) detail = JSON.stringify({ truncated: true });
+    if (Buffer.byteLength(detail, 'utf8') > 4096) detail = JSON.stringify({ truncated: true });
     const id = crypto.randomUUID();
     this.db.prepare('INSERT INTO audit_events(id,at,actor_kind,actor_id,action,target_kind,target_id,detail_json) VALUES(?,?,?,?,?,?,?,?)').run(id, new Date().toISOString(), input.actorKind, input.actorId ?? null, input.action, input.targetKind ?? null, input.targetId ?? null, detail);
     return this.map(this.db.prepare('SELECT * FROM audit_events WHERE id=?').get(id) as Row);

@@ -1,6 +1,6 @@
 # Symlink-safe agent-directory file access
 
-Status: shipped on `main` (targets `0.4.0-beta.x`). Scope: how the coordinator reads, writes,
+Status: integration source for `0.4.0-beta.x`; completed checks are recorded in `runtime/VERIFICATION.md`. Scope: how the coordinator reads, writes,
 lists, and deletes inside an agent's managed directories without being redirected by a symlink
 the agent planted or swaps in mid-operation. Module: `runtime/safe-fs.ts`; callers in
 `runtime/service.ts` and `runtime/transfer-files.ts`.
@@ -40,9 +40,7 @@ components (`components`).
   openat-relative to the held inode and survives a rename/symlink swap of that directory. Leaf
   reads and writes use `O_NOFOLLOW` (ELOOP on a symlink) and `O_NONBLOCK` (so a FIFO never blocks;
   ENXIO on a reader-less FIFO write).
-- **`path-fallback`** (non-Linux; also selectable by the explicitly enabled test override). Lexical containment
-  only (`containedPath`): follows symlinks exactly like the legacy code and stays exposed to the
-  parent-swap race. The sole hardening carried over is refusing to delete a symlink.
+- **`path-fallback`** (non-Linux; also selectable by the explicitly enabled test override). Rejects static symlink components and leaves, refuses special files, and verifies regular-file identity before truncating or writing. Reads are bounded when callers supply a limit; `O_NOFOLLOW` and `O_NONBLOCK` are used where supported. This mode still cannot provide Linux's held-directory confinement against concurrent parent replacement.
 - **`unsupported`**. A Linux host whose probe failed. `requireMode` throws, and the HTTP layer
   maps the resulting `SafeFsError` to **400** (`safeFsErrorStatus`), so file operations fail
   closed rather than returning a 5xx or silently degrading.
@@ -86,9 +84,7 @@ refuse to register unless `OPEN_HARNESS_SAFE_FS_TEST_HOOKS=1`; the flag is off b
 
 ## Limitations and pending validation
 
-- **Fallback is unprotected.** `path-fallback` keeps the pathname race; its recursive delete has
-  no pre-scan (earlier files are removed before a nested symlink stops it), and its writes can
-  hang on a planted FIFO.
+- **Fallback does not confine concurrent parent swaps.** It refuses static links and special files and pre-scans recursive removals for symlinks, depth and entry limits before deleting. Those checks do not make pathname traversal equivalent to Linux's held-directory operations.
 - **Residual window in the Linux delete.** Between a child's `lstat` and its `unlink` through the
   held parent, a swap can at most unlink a different entry *inside the held directory* (as a link,
   not followed), never one outside it.
@@ -98,12 +94,10 @@ refuse to register unless `OPEN_HARNESS_SAFE_FS_TEST_HOOKS=1`; the flag is off b
 - **Pre-existing gaps.** Skill and `MEMORY.md`/`USER.md` reads are not byte-capped; a large file
   is read whole into memory. File listing reads the entire directory and re-`stat`s each entry
   before trimming to 200. A first concurrent use of a scope can return `409` (`ensureFileDir` is a
-  non-atomic stat-then-mkdir). Synchronous filesystem work runs on the event loop. Linux recursive
-  deletion and transfer export enforce entry/depth limits, but fallback recursive deletion does
-  not; listings read the whole directory before trimming results. Entry/depth checks also do not
+  non-atomic stat-then-mkdir). Synchronous filesystem work runs on the event loop. Recursive deletion and transfer export enforce entry/depth limits; listings read the whole directory before trimming results. Entry/depth checks also do not
   bound the initial whole-directory allocation by `readdirSync`.
 - **Unverified.** Not exercised on Node 22.13 (the `engines` minimum; the suite ran on Node 24) or
   inside the coordinator container. Real-Docker validation, a transfer over a real paired runner,
-  and the macOS/Windows fallback are pending (no VM approved).
+  and native macOS/Windows fallback acceptance require separate evidence.
 
 See [`SECURITY.md`](../../SECURITY.md) for the operator-facing summary.

@@ -13,8 +13,8 @@ test('long agent IDs have distinct, deterministic, bounded container names', () 
     assert.equal(id.length, 80);
     const name = containerNameFor(id);
     assert.equal(name, containerNameFor(id));
-    assert.equal(name.length, 'open-harness-'.length + 48);
-    assert.match(name, /^open-harness-a{39}-[0-9a-f]{8}$/);
+    assert.equal(name.length, 'open-harness-'.length + 80);
+    assert.equal(name, `open-harness-${id}`);
   }
 });
 

@@ -17,13 +17,14 @@ const member = (conversationId: string, id: string) => ({ conversation_id: conve
 const owner = (conversationId: string) => ({ ...member(conversationId, 'user'), participant_kind: 'user', role: 'owner' });
 const chat = (id: string, title: string, agents: string[]): Row => ({ id, title, kind: 'group', turn_policy: 'manual', auto_turns_enabled: 1, source: 'native', created_at: stamp, updated_at: stamp, members: [owner(id), ...agents.map(agent => member(id, agent))], messages: [] });
 
-async function mockConversations(page: Page, options: { chats?: Row[]; failList?: number; noHalt?: boolean; holdSend?: Promise<void>; interject?: { agentId: string; body: string }; noScheduledRuns?: boolean } = {}) {
+async function mockConversations(page: Page, options: { chats?: Row[]; failList?: number; noHalt?: boolean; holdSend?: Promise<void>; interject?: { agentId: string; body: string }; noScheduledRuns?: boolean; failSend?: number } = {}) {
   const chats = options.chats || [], calls: string[] = [], bodies: Record<string, unknown>[] = [];
-  let failures = options.failList || 0, seq = 0;
+  let failures = options.failList || 0, sendFailures = options.failSend || 0, seq = 0;
   const message = (conversationId: string, fields: Record<string, unknown>) => ({ seq: ++seq, id: `m-${seq}`, conversation_id: conversationId, idempotency_key: null, mentions_json: '[]', in_reply_to: null, origin_run_id: null, round_id: null, source: 'native', created_at: stamp, ...fields });
   const replies: { conversationId: string; agentId: string; body: string }[] = [];
   await page.route(url => url.port === String(controlPort) && url.pathname.startsWith('/v1/conversations'), async route => {
     const request = route.request(), method = request.method(), url = new URL(request.url()), { pathname } = url;
+    if (pathname === '/v1/conversations' && method === 'GET' && url.searchParams.get('kind') !== 'group') return route.continue();
     if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     calls.push(`${method} ${pathname}${url.search}`);
     if (pathname === '/v1/conversations' && method === 'GET') {
@@ -45,7 +46,11 @@ async function mockConversations(page: Page, options: { chats?: Row[]; failList?
       // An agent speaks between the last poll and this send, so the send response's seq jumps past it.
       if (options.interject) row.messages.push(message(row.id, { sender_kind: 'agent', sender_id: options.interject.agentId, sender_name: names[options.interject.agentId], body: options.interject.body }));
       const sent = message(row.id, { sender_kind: 'user', sender_id: 'user', sender_name: 'User', body: input.body, idempotency_key: input.idempotencyKey, mentions_json: JSON.stringify(input.mentions || []) });
+      // A lost response can leave the server with the first message while the browser keeps its draft.
+      const existing = row.messages.find(item => item.idempotency_key === input.idempotencyKey);
+      if (existing) return route.fulfill({ headers: cors, json: existing });
       row.messages.push(sent);
+      if (sendFailures-- > 0) return route.fulfill({ status: 503, headers: cors, json: { error: 'The response was interrupted. Try again.' } });
       for (const agentId of input.mentions || []) replies.push({ conversationId: row.id, agentId, body: `${names[agentId]} here — on it.` });
       if (options.noScheduledRuns) return route.fulfill({ status: 201, headers: cors, json: sent });
       return route.fulfill({ status: 201, headers: cors, json: { ...sent, scheduledRuns: (input.mentions || []).map((agentId: string) => ({ agentId, runId: `run-${agentId}` })) } });
@@ -70,7 +75,7 @@ async function mockConversations(page: Page, options: { chats?: Row[]; failList?
 
 async function openGroupChats(page: Page, project: string) {
   if (project === 'mobile') await page.getByRole('button', { name: 'Open navigation' }).click();
-  await page.getByRole('button', { name: /Group chats/ }).first().click();
+  await page.getByRole('button', { name: 'Groups', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Group chats', level: 1 })).toBeVisible();
 }
 const row = (page: Page, name: string) => page.locator('.file-table-row').filter({ hasText: name });
@@ -110,6 +115,17 @@ test('sends an @mention once and shows the agent reply from polling', async ({ p
   await page.getByRole('button', { name: 'Open Launch planning' }).click();
   await expect(page.getByRole('heading', { name: 'No messages yet.' })).toBeVisible();
   const composer = page.getByRole('textbox', { name: 'Message the group' });
+  const composerBottom = () => page.locator('.composer-wrap').evaluate(element => element.getBoundingClientRect().bottom);
+  expect(await composerBottom()).toBeLessThanOrEqual(await page.evaluate(() => window.innerHeight + 1));
+  if (testInfo.project.name === 'mobile') {
+    await page.evaluate(() => {
+      Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: window.innerHeight - 280 });
+      Object.defineProperty(window.visualViewport!, 'offsetTop', { configurable: true, value: 0 });
+      Object.defineProperty(window.visualViewport!, 'scale', { configurable: true, value: 1 });
+      window.visualViewport!.dispatchEvent(new Event('resize'));
+    });
+    await expect.poll(composerBottom).toBeLessThanOrEqual(await page.evaluate(() => window.innerHeight - 280 + 1));
+  }
   await composer.fill('@Sc');
   await page.getByRole('listbox', { name: 'Mention an agent' }).getByRole('option', { name: '@Scout' }).click();
   await expect(composer).toHaveValue('@Scout ');
@@ -239,4 +255,23 @@ test('a list that fails to load can be retried', async ({ page }, testInfo) => {
   await expect(page.getByRole('alert').filter({ hasText: 'Group chats are unavailable right now.' })).toBeVisible();
   await page.getByRole('button', { name: 'Try again' }).click();
   await expect(page.getByRole('heading', { name: 'No group chats yet.' })).toBeVisible();
+});
+
+test('choosing a mention after an interrupted send creates a new message key', async ({ page }, testInfo) => {
+  const mock = await mockConversations(page, { chats: [chat('c-1', 'Retry mention', ['atlas', 'scout'])], failSend: 1 });
+  await load(page);
+  await openGroupChats(page, testInfo.project.name);
+  await page.getByRole('button', { name: 'Open Retry mention' }).click();
+  const composer = page.getByRole('textbox', { name: 'Message the group' });
+  await composer.fill('Please ask @Sc');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'The response was interrupted.' })).toBeVisible();
+  await expect(composer).toHaveValue('Please ask @Sc');
+  await page.getByRole('listbox', { name: 'Mention an agent' }).getByRole('option', { name: '@Scout' }).click();
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(composer).toHaveValue('');
+  expect(mock.bodies).toHaveLength(2);
+  expect(mock.bodies[1]).toMatchObject({ body: 'Please ask @Scout', mentions: ['scout'] });
+  expect(mock.bodies[1].idempotencyKey).not.toBe(mock.bodies[0].idempotencyKey);
+  await expect(page.locator('article[data-sender-kind="user"]').filter({ hasText: 'Please ask @Scout' })).toHaveCount(1);
 });

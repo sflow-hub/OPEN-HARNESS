@@ -28,9 +28,15 @@ async function deleteButton(page: Page) {
   return button;
 }
 
+let createdAgents: string[] = [];
 test.beforeEach(async ({ request, page }) => {
+  createdAgents = [];
   await request.post(control + '/v1/agents/sync', { headers: await auth(request), data: { agents: initialWorkspace.agents } });
   await page.addInitScript(() => localStorage.setItem('open-harness.onboarding.v1', 'done'));
+});
+
+test.afterEach(async ({ request }) => {
+  for (const id of createdAgents) expect([200, 404]).toContain((await request.delete(`${control}/v1/agents/${id}`, { headers: await auth(request) })).status());
 });
 
 async function load(page: Page) {
@@ -46,6 +52,7 @@ test('creating an agent uses the coordinator and survives a reload', async ({ pa
   const response = await created;
   expect(response.status()).toBe(201);
   const id = (await response.json()).agent.id as string;
+  createdAgents.push(id);
   const dialog = page.getByRole('dialog', { name: 'Agent settings' });
   await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('New agent');
   await dialog.getByLabel('Name', { exact: true }).fill(name);
@@ -80,6 +87,7 @@ test('a new agent starts with an empty conversation', async ({ page, request }, 
   const created = createResponse(page);
   await page.getByRole('button', { name: 'New agent', exact: true }).click();
   const id = (await (await created).json()).agent.id as string;
+  createdAgents.push(id);
   const dialog = page.getByRole('dialog', { name: 'Agent settings' });
   await dialog.getByRole('button', { name: 'Close agent settings' }).click();
   await expect(dialog).toBeHidden();
@@ -93,29 +101,57 @@ test('a new agent starts with an empty conversation', async ({ page, request }, 
 
 test('a deleted agent stays gone after reload, even from a stale cache', async ({ page, request }) => {
   const name = unique('Courier');
+  // Install seeded cache after pagehide has flushed the old page's React state.
+  await page.addInitScript(() => {
+    const pending = localStorage.getItem('fixture.next-workspace');
+    if (pending) { localStorage.setItem('open-harness.workspace.v2', pending); localStorage.removeItem('fixture.next-workspace'); }
+  });
   const created = await (await request.post(control + '/v1/agents', { headers: await auth(request), data: { name, role: 'Delivers' } })).json();
   const id = created.agent.id as string;
+  createdAgents.push(id);
   await load(page);
   await expect.poll(() => storedAgentIds(page)).toContain(id);
+  // Deleting an agent with cached history must not invalidate everyone else's workspace.
+  await page.evaluate(agentId => {
+    const saved = JSON.parse(localStorage.getItem('open-harness.workspace.v2')!);
+    saved.conversations = [
+      { id: 'deleted-history', agentId, title: 'Courier history', updatedAt: new Date().toISOString(), messages: [{ id: 'deleted-message', role: 'user', content: 'Courier private history' }] },
+      { id: 'kept-history', agentId: 'atlas', title: 'Keep this history', updatedAt: new Date().toISOString(), messages: [{ id: 'kept-message', role: 'user', content: 'Unrelated history survives' }] },
+    ];
+    saved.files.push({ id: 'kept-file', agentId: 'atlas', name: 'kept.txt', content: 'Unrelated file survives', updatedAt: new Date().toISOString() });
+    localStorage.setItem('fixture.next-workspace', JSON.stringify(saved));
+  }, id);
+  await page.reload();
   await card(page, name).click();
   page.once('dialog', dialog => void dialog.accept());
   await (await deleteButton(page)).click();
   await expect(page.getByText(`${name} was deleted.`)).toBeVisible();
   expect((await serverAgents(request)).map(agent => agent.id)).not.toContain(id);
   await expect.poll(() => storedWithout(page, id)).toBe(true);
+  const expectPreservedCache = async () => {
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('open-harness.workspace.v2')!));
+    expect(saved.conversations.some((item: { agentId: string }) => item.agentId === id)).toBe(false);
+    expect(saved.conversations.find((item: { id: string }) => item.id === 'kept-history')?.messages[0].content).toBe('Unrelated history survives');
+    expect(saved.files.find((item: { id: string }) => item.id === 'kept-file')?.content).toBe('Unrelated file survives');
+  };
+  await expectPreservedCache();
+  await page.reload();
+  await expect.poll(() => storedWithout(page, id)).toBe(true);
+  await expectPreservedCache();
 
   // A tab that never saw the delete still has the agent cached; sync must not bring it back.
   await page.evaluate(([agentId, agentName]) => {
     const saved = JSON.parse(localStorage.getItem('open-harness.workspace.v2')!);
     saved.agents.push({ id: agentId, name: agentName, role: 'Delivers', description: '', instructions: '', memory: [], tone: 0 });
-    localStorage.setItem('open-harness.workspace.v2', JSON.stringify(saved));
+    saved.conversations.push({ id: 'stale-deleted-chat', agentId, title: 'Stale chat', messages: [], updatedAt: new Date().toISOString() });
+    localStorage.setItem('fixture.next-workspace', JSON.stringify(saved));
   }, [id, name]);
-  expect(await storedAgentIds(page)).toContain(id);
   await page.reload();
   await expect(page.getByRole('button', { name: 'Edit Atlas profile' })).toBeVisible();
   await expect(card(page, name)).toHaveCount(0);
   await expect.poll(() => storedWithout(page, id)).toBe(true);
   expect((await serverAgents(request)).map(agent => agent.id)).not.toContain(id);
+  await expectPreservedCache();
 });
 
 test('a refused delete shows the reason and keeps the agent', async ({ page }) => {

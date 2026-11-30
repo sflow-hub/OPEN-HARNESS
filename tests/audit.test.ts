@@ -38,6 +38,9 @@ test("audit recursively redacts sensitive keys and caps serialized detail", () =
     assert.ok(!JSON.stringify(audit.list()).includes('sensitive'));
     const capped = audit.record({ actorKind: 'system', action: 'test', detail: { text: '😀'.repeat(4096) } });
     assert.deepEqual(capped.detail, { truncated: true });
+    const multibyte = audit.record({ actorKind: 'system', action: 'test', detail: { text: '😀'.repeat(1100) } });
+    assert.deepEqual(multibyte.detail, { truncated: true });
+
     assert.ok(JSON.stringify(capped.detail).length <= 4096);
     const boundary = audit.record({ actorKind: 'system', action: 'test', detail: { text: 'a'.repeat(4085) } });
     assert.equal(JSON.stringify(boundary.detail).length, 4096);

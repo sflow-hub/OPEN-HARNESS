@@ -6,8 +6,8 @@ export const MAX_TURNS_PER_HOUR = 30;
 export const MAX_DELEGATIONS = 4;
 const MAX_MESSAGES = 100, MAX_PROMPT_CHARS = 20000;
 const terminal = ['completed', 'failed', 'cancelled', 'interrupted'];
-type Delivery = { message_id: string; recipient_id: string; state: string; delegation_root: string | null; hop_depth: number | null; consumed_run_id: string | null };
-type Turn = { agentId: string; conversationId: string; prompt: string; depth?: number; deferStart: boolean };
+type Delivery = { message_id: string; recipient_id: string; state: string; delegation_root: string | null; hop_depth: number | null; consumed_run_id: string | null; attempts: number };
+type Turn = { agentId: string; conversationId: string; prompt: string; depth?: number; deferStart: boolean; sourceRunId?: string };
 
 export class Messaging {
   constructor(readonly store: Pick<Store, 'db' | 'getRun' | 'listRuns' | 'appendEvent'>, readonly conversations: Conversations, readonly createTurn: (input: Turn) => RunRow, readonly clock = () => new Date()) {}
@@ -41,11 +41,15 @@ export class Messaging {
   commitTurn(runId: string, output: string) {
     const run = this.store.getRun(runId); if (!run || run.state !== 'completed' || !this.isTurn(runId)) return;
     return this.transaction(() => {
+      const speaking = this.conversations.getConversation(run.conversation_id).members.some(member => member.participant_kind === 'agent' && member.participant_id === run.agent_id && member.role !== 'observer');
+      const dropped = this.store.db.prepare("SELECT 1 FROM message_deliveries WHERE consumed_run_id=? AND recipient_kind='agent' AND recipient_id=? AND state='dropped'").get(runId, run.agent_id);
+      if (!speaking || dropped) { this.store.db.prepare("UPDATE message_deliveries SET state='dropped',updated_at=? WHERE consumed_run_id=? AND state='delivered'").run(this.clock().toISOString(), runId); return; }
       const message = this.conversations.postMessage({ conversationId: run.conversation_id, sender: { kind: 'agent', id: run.agent_id }, body: (output || '(No response.)').slice(0, 20000), originRunId: run.id, idempotencyKey: `turn-result:${run.id}` });
       this.store.db.prepare("UPDATE message_deliveries SET state='consumed',updated_at=? WHERE consumed_run_id=? AND state='delivered'").run(this.clock().toISOString(), runId); return message;
     });
   }
-  resetFailedTurn(runId: string) { if (['failed', 'cancelled', 'interrupted'].includes(this.store.getRun(runId)?.state || '')) this.store.db.prepare("UPDATE message_deliveries SET state='pending',consumed_run_id=NULL,updated_at=? WHERE consumed_run_id=? AND state='delivered'").run(this.clock().toISOString(), runId); }
+  // Keep the attempted run: restart must not turn an uncertain or stopped follow-up into new work.
+  resetFailedTurn(runId: string) { if (['failed', 'cancelled', 'interrupted'].includes(this.store.getRun(runId)?.state || '')) this.store.db.prepare("UPDATE message_deliveries SET state='pending',updated_at=? WHERE consumed_run_id=? AND state='delivered'").run(this.clock().toISOString(), runId); }
   buildTurnPrompt(conversation: string, agent: string) {
     const c = this.conversations.getConversation(conversation);
     if (!c.members.some(m => m.participant_kind === 'agent' && m.participant_id === agent && m.role !== 'observer')) throw new ConversationError('A speaking membership is required.', 403);
@@ -62,7 +66,7 @@ export class Messaging {
       const count = this.store.db.prepare("SELECT COUNT(*) AS n FROM events e JOIN runs r ON r.id=e.run_id WHERE e.type='messaging.turn' AND r.conversation_id=? AND r.created_at>=?").get(conversation, new Date(this.clock().getTime() - 3600000).toISOString()) as { n: number };
       if (count.n >= MAX_TURNS_PER_HOUR) { this.conversations.postSystem(conversation, 'Agent turn limit reached. Try again after an hour.', `turn-limit:${Math.floor(this.clock().getTime() / 3600000)}`); break; }
       this.transaction(() => {
-        const run = this.createTurn({ agentId, conversationId: conversation, prompt: this.buildTurnPrompt(conversation, agentId), depth: lineage.hop_depth, deferStart: true });
+        const run = this.createTurn({ agentId, conversationId: conversation, prompt: this.buildTurnPrompt(conversation, agentId), depth: lineage.hop_depth, deferStart: true, sourceRunId: lineage.anchor });
         this.store.appendEvent(run.id, 'messaging.turn', lineage); this.selectInbox(agentId, conversation, run.id); scheduled.push({ agentId, runId: run.id });
       });
     }
@@ -79,16 +83,21 @@ export class Messaging {
     const parent = this.store.getRun(child.parent_run_id); if (!parent) return;
     return this.transaction(() => {
       const conversationId = this.delegationConversation(parent, child);
+      const members = this.conversations.getConversation(conversationId).members;
+      if (![parent.agent_id, child.agent_id].every(id => members.some(member => member.participant_kind === 'agent' && member.participant_id === id && member.role !== 'observer'))) return;
       const request = this.conversations.postMessage({ conversationId, sender: { kind: 'agent', id: parent.agent_id }, body: child.prompt.slice(0, 20000), idempotencyKey: `delegation-request:${child.id}`, originRunId: parent.id });
-      const result = this.conversations.postMessage({ conversationId, sender: { kind: 'agent', id: child.agent_id }, body: (child.state === 'completed' ? child.result || '(No response.)' : `${child.state}: ${child.error || child.state}`).slice(0, 20000), idempotencyKey: `delegation-result:${child.id}`, originRunId: child.id, inReplyTo: request.id });
+      const result = this.store.db.prepare("SELECT * FROM messages WHERE conversation_id=? AND sender_kind='agent' AND sender_id=? AND idempotency_key=?").get(conversationId, child.agent_id, `delegation-result:${child.id}`) as MessageRow | undefined || this.conversations.postMessage({ conversationId, sender: { kind: 'agent', id: child.agent_id }, body: (child.state === 'completed' ? child.result || '(No response.)' : `${child.state}: ${child.error || child.state}`).slice(0, 20000), idempotencyKey: `delegation-result:${child.id}`, originRunId: child.id, inReplyTo: request.id });
       const carried = this.lineage(parent.id); let root = parent; while (root.parent_run_id) { const previous = this.store.getRun(root.parent_run_id); if (!previous) break; root = previous; }
       const lineage = { delegation_root: carried.delegation_root || root.id, hop_depth: child.depth + 1, anchor: child.id };
       this.store.db.prepare("UPDATE message_deliveries SET delegation_root=?,hop_depth=? WHERE message_id=? AND recipient_kind='agent' AND recipient_id=?").run(lineage.delegation_root, lineage.hop_depth, result.id, parent.agent_id);
-      const delivery = this.store.db.prepare("SELECT state,consumed_run_id FROM message_deliveries WHERE message_id=? AND recipient_kind='agent' AND recipient_id=?").get(result.id, parent.agent_id) as Pick<Delivery, 'state' | 'consumed_run_id'> | undefined;
-      if (delivery?.state === 'pending' && !delivery.consumed_run_id) this.schedule(conversationId, [parent.agent_id], lineage);
+      const delivery = this.store.db.prepare("SELECT state,consumed_run_id,attempts FROM message_deliveries WHERE message_id=? AND recipient_kind='agent' AND recipient_id=?").get(result.id, parent.agent_id) as Pick<Delivery, 'state' | 'consumed_run_id' | 'attempts'> | undefined;
+      if (delivery?.state === 'pending' && !delivery.consumed_run_id && delivery.attempts === 0) {
+        try { this.schedule(conversationId, [parent.agent_id], lineage); }
+        catch { this.conversations.postSystem(conversationId, 'An automatic follow-up could not start. The result is saved; review the previous task before continuing.', `followup-blocked:${child.id}`); }
+      }
       return result;
     });
   }
-  onRun(run: RunRow) { if (!terminal.includes(run.state)) return; if (this.isTurn(run.id)) { if (run.state === 'completed') this.commitTurn(run.id, run.result || ''); else this.resetFailedTurn(run.id); } if (run.parent_run_id) this.postDelegationResult(run); }
+  onRun(run: RunRow) { if (!terminal.includes(run.state)) return; if (this.isTurn(run.id)) { if (run.state === 'completed') this.commitTurn(run.id, run.result || ''); else this.resetFailedTurn(run.id); } if (run.parent_run_id && this.store.db.prepare('SELECT 1 FROM conversations WHERE id=?').get(`delegation:${run.parent_run_id}:${run.agent_id}`)) this.postDelegationResult(run); }
   bootSweep() { for (const run of this.store.db.prepare('SELECT * FROM runs').all() as RunRow[]) { this.resetFailedTurn(run.id); this.onRun(run); } }
 }

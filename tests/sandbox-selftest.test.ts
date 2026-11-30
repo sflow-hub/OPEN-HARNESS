@@ -167,9 +167,18 @@ test('mock HTTP self-test requires operator auth, persists history and records a
   assert.equal((await request(path)).history.length, 20);
   const audit = await request('/v1/audit?action=sandbox.selftest');
   assert.equal(audit.events.length, 22); assert.deepEqual(audit.events[0].detail, { status: 'red', attestation: 'mock' });
-  const security = await request('/v1/workspace/security');
-  await request('/v1/workspace/security', 'PUT', { revision: security.revision, allowDirectAccess: true, confirm: true });
   const { profile } = await request('/v1/agents/atlas/profile');
-  await request('/v1/agents/atlas/profile', 'PUT', { ...profile, computer: { ...profile.computer, access: 'direct' } });
-  const direct = await request(path, 'POST'); assert.equal(direct.result.runnerKind, 'native'); assert.equal(direct.result.attestation, 'mock');
+  const direct = await fetch(base + '/v1/agents/atlas/profile', { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...profile, computer: { ...profile.computer, access: 'direct' } }) });
+  assert.equal(direct.status, 400); assert.match((await direct.json()).error, /not sandboxed and is disabled/);
+  assert.equal((await request(path)).latest.result.runnerKind, 'container');
+});
+
+test('mount attestation rejects missing mounts and permits explicit repeated source grants', () => {
+  const absent = fixture(); absent.Mounts = [];
+  assert.equal(attestContainer(absent, expected).checks.mounts_expected.ok, false);
+  const partial = fixture(); partial.Mounts.pop();
+  assert.equal(attestContainer(partial, expected).checks.mounts_expected.ok, false);
+  const repeated = fixture(); repeated.Mounts.push({ Source: '/state/shared', Destination: '/workspace/mounts/folder-1', RW: false });
+  const computer: ComputerConfig = { ...DEFAULT_COMPUTER, access: 'folders', folders: [{ id: 'shared-read', path: '/state/shared', mode: 'read' }] };
+  assert.equal(attestContainer(repeated, { ...expected, computer }).checks.mounts_expected.ok, true);
 });

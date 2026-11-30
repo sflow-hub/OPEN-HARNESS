@@ -4,8 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { exportAgentFiles, importAgentFiles, insideRoot, type TransferBundle } from '../runtime/transfer-files';
-import { posix, win32 } from 'node:path';
+import { exportAgentFiles, importAgentFiles, type TransferBundle } from '../runtime/transfer-files';
 
 import { __setSafeFsHook, safeFsMode } from '../runtime/safe-fs';
 
@@ -28,7 +27,7 @@ test('managed files round trip with private staging and restrictive file permiss
   const original = exportAgentFiles(state, 'atlas');
   assert.deepEqual(importAgentFiles(state, 'scout', original), { checksum: original.checksum, files: 4 });
   assert.deepEqual(exportAgentFiles(state, 'scout'), original);
-  for (const file of original.files) assert.equal(lstatSync(join(state, 'agents', 'scout', file.path)).mode & 0o777, 0o600);
+  for (const file of original.files) if (process.platform !== 'win32') assert.equal(lstatSync(join(state, 'agents', 'scout', file.path)).mode & 0o777, 0o600);
   assertNoStaging(state);
 });
 
@@ -37,7 +36,7 @@ for (const path of ['private/nested', 'profile/skills', 'private/leaf.txt', 'pri
     const { state, outside, agent } = fixture(t), leaf = path === 'private/leaf.txt';
     const outsideFile = join(outside, 'leaf.txt'); writeFileSync(outsideFile, 'original');
     const link = join(agent, path); mkdirSync(dirname(link), { recursive: true });
-    symlinkSync(leaf ? outsideFile : outside, link);
+    symlinkSync(leaf ? outsideFile : outside, link, leaf ? 'file' : process.platform === 'win32' ? 'junction' : 'dir');
     const target = leaf ? path : path === 'profile' ? 'profile/MEMORY.md' : `${path ? path + '/' : 'private/'}new.txt`;
     assert.throws(() => importAgentFiles(state, 'atlas', bundle([target])), /symbolic link/);
     assert.equal(readFileSync(outsideFile, 'utf8'), 'original');
@@ -59,7 +58,7 @@ for (const invalid of ['file checksum', 'bundle checksum', 'path']) {
 
 test('rejects a non-directory parent and removes staging after commit failure', t => {
   const { state, agent } = fixture(t); mkdirSync(agent, { recursive: true }); writeFileSync(join(agent, 'private'), 'original');
-  assert.throws(() => importAgentFiles(state, 'atlas', bundle(['private/file.txt'])), /non-directory/);
+  assert.throws(() => importAgentFiles(state, 'atlas', bundle(['private/file.txt'])), /non-directory|not a directory|non-regular/);
   assert.equal(readFileSync(join(agent, 'private'), 'utf8'), 'original'); assertNoStaging(state);
 });
 
@@ -68,7 +67,7 @@ test('export skips symlinked files, directories and allowed roots without readin
   const { state, agent, outside } = fixture(t); mkdirSync(join(agent, 'private'), { recursive: true }); mkdirSync(join(agent, 'profile'));
   writeFileSync(join(outside, 'secret.txt'), 'outside secret'); writeFileSync(join(agent, 'private', 'safe.txt'), 'inside');
   symlinkSync(join(outside, 'secret.txt'), join(agent, 'private', 'link.txt'));
-  symlinkSync(outside, join(agent, 'private', 'linked-dir')); symlinkSync(outside, join(agent, 'profile', 'skills'));
+  symlinkSync(outside, join(agent, 'private', 'linked-dir'), process.platform === 'win32' ? 'junction' : 'dir'); symlinkSync(outside, join(agent, 'profile', 'skills'), process.platform === 'win32' ? 'junction' : 'dir');
   symlinkSync(join(outside, 'secret.txt'), join(agent, 'profile', 'MEMORY.md'));
   const value = exportAgentFiles(state, 'atlas');
   assert.deepEqual(value.files.map(file => file.path), ['private/safe.txt']);
@@ -96,16 +95,16 @@ test('import replaces an existing regular file', t => {
   assert.equal(readFileSync(join(agent, 'private', 'file.txt'), 'utf8'), 'imported'); assertNoStaging(state);
 });
 
-test('import reports partial commits when a later parent is a regular file', t => {
+test('import validates every existing parent before committing any file', t => {
   const { state, agent } = fixture(t); mkdirSync(join(agent, 'private'), { recursive: true }); writeFileSync(join(agent, 'private', 'blocked'), 'original');
-  assert.throws(() => importAgentFiles(state, 'atlas', bundle(['private/first.txt', 'private/blocked/second.txt'])), /non-directory\. \(1 of 2 files committed\)/);
-  assert.equal(readFileSync(join(agent, 'private', 'first.txt'), 'utf8'), 'imported');
+  assert.throws(() => importAgentFiles(state, 'atlas', bundle(['private/first.txt', 'private/blocked/second.txt'])), /not a directory/);
+  assert.equal(existsSync(join(agent, 'private', 'first.txt')), false);
   assert.equal(readFileSync(join(agent, 'private', 'blocked'), 'utf8'), 'original'); assertNoStaging(state);
 });
 
 test('import refuses a directory at the leaf', t => {
   const { state, agent } = fixture(t); mkdirSync(join(agent, 'private', 'file.txt'), { recursive: true });
-  assert.throws(() => importAgentFiles(state, 'atlas', bundle(['private/file.txt'])), /non-directory/); assertNoStaging(state);
+  assert.throws(() => importAgentFiles(state, 'atlas', bundle(['private/file.txt'])), /non-directory|not a directory|non-regular/); assertNoStaging(state);
 });
 
 test('import commits into the held parent after a parent swap', { skip: safeFsMode() !== 'fd-relative' }, t => {
@@ -121,15 +120,4 @@ test('import commits into the held parent after a parent swap', { skip: safeFsMo
   importAgentFiles(state, 'atlas', bundle(['private/dest/file.txt']));
   assert.equal(swapped, true); assert.equal(readFileSync(join(agent, 'private', 'held', 'file.txt'), 'utf8'), 'imported');
   assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'outside'); assert.deepEqual(readdirSync(outside), ['file.txt']); assertNoStaging(state);
-});
-
-test('import containment uses native path semantics, including Windows', () => {
-  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'C:\\state\\agents\\atlas\\private\\a.txt', win32), true);
-  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'C:\\state\\agents\\atlas', win32), true);
-  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'C:\\state\\agents\\atlas-other\\a.txt', win32), false);
-  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'D:\\elsewhere\\a.txt', win32), false);
-  assert.equal(insideRoot('/state/agents/atlas', '/state/agents/atlas/private/a.txt', posix), true);
-  assert.equal(insideRoot('/state/agents/atlas', '/state/agents/atlas/..foo', posix), true);
-  assert.equal(insideRoot('/state/agents/atlas', '/state/agents/atlas-other/a.txt', posix), false);
-  assert.equal(insideRoot('/state/agents/atlas', '/state/agents', posix), false);
 });

@@ -31,6 +31,38 @@ test("lists approvals with agent filters, bounded pages and computed expiry", ()
   } finally { store.db.close(); }
 });
 
+
+test("durable approval intermediates remain outstanding until the run ends", () => {
+  const store = new Store(":memory:");
+  try {
+    const created = new Date().toISOString(), live = ["pending", "submitting", "submitted"];
+    const cases: { id: string; stored: string; run: RunState; state: string; decision: string | null }[] = [];
+    for (const run of ["waiting_approval", "running", "completed", "failed", "cancelled", "interrupted"] as RunState[]) {
+      for (const stored of live) cases.push({ id: `${run}-${stored}`, stored, run, state: ["running", "waiting_approval"].includes(run) ? stored : "expired", decision: null });
+    }
+    for (const stored of ["approve", "deny", "expired"]) cases.push({ id: stored, stored, run: "running", state: stored === "expired" ? "expired" : "resolved", decision: stored === "expired" ? null : stored });
+    for (const item of cases) {
+      store.createRun({ id: item.id, agent_id: "atlas", conversation_id: "chat", prompt: "", state: item.run, session_id: null, parent_run_id: null, depth: 0, created_at: created, updated_at: created, result: null, error: null });
+      store.createApproval(item.id, item.id, "gateway", {});
+      store.db.prepare("UPDATE approvals SET state=? WHERE id=?").run(item.stored, item.id);
+    }
+    const all = listApprovals(store, { state: "all" });
+    assert.equal(all.pendingCount, 6); assert.equal(all.approvals.length, cases.length);
+    for (const expected of cases) {
+      const item = all.approvals.find(item => item.id === expected.id)!;
+      assert.equal(item.state, expected.state, expected.id); assert.equal(item.decision, expected.decision, expected.id);
+      assert.equal(store.approval(expected.id)!.state, expected.stored, 'Listing must not mutate the durable approval state');
+    }
+    const pending = listApprovals(store, { state: "pending", limit: 2 });
+    assert.equal(pending.pendingCount, 6); assert.equal(pending.approvals.length, 2);
+    assert.deepEqual(new Set(listApprovals(store).approvals.map(item => item.state)), new Set(live));
+    const resolved = listApprovals(store, { state: "resolved" });
+    assert.equal(resolved.pendingCount, 6); assert.equal(resolved.approvals.length, cases.length - 6);
+    assert.ok(resolved.approvals.every(item => ["expired", "resolved"].includes(item.state)));
+    assert.deepEqual(listApprovals(store, { agentId: "missing" }), { approvals: [], pendingCount: 0 });
+  } finally { store.db.close(); }
+});
+
 test("summaries exclude sensitive keys and their descendants and truncate text", () => {
   const payload = { secret: { command: "secret" }, apiKey: { tool_name: "secret" }, token: "secret", password: "secret", values: { description: "secret" }, args: { command: "x".repeat(400) }, tool_name: "terminal" };
   assert.deepEqual(approvalSummary(JSON.stringify(payload)), { toolName: "terminal", description: "x".repeat(300) });

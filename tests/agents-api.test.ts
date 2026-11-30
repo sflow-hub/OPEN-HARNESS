@@ -9,6 +9,7 @@ import { Profiles, ProfileError } from '../runtime/profiles';
 import { TeamStore } from '../runtime/teams';
 import { TaskStore } from '../runtime/tasks';
 import { draftProfile, profileAgent } from '../lib/agent-profile';
+import { generateRunnerKeyPair } from '../lib/runner-crypto';
 import type { Agent } from '../lib/types';
 
 test('agent creation validates input, mints unique IDs, and keeps safe defaults', () => {
@@ -99,6 +100,16 @@ test('agent HTTP API creates, validates, deletes, and treats browser sync as see
     await request(`/v1/agents/${agent.id}/stop`, 'POST', {});
     const reservedProfile = { ...agent.profile!, computer: { ...agent.profile!.computer, reserveMachine: true } };
     assert.equal((await request(`/v1/agents/${agent.id}/profile`, 'PUT', reservedProfile)).status, 200);
+    const savedProfile = await (await request(`/v1/agents/${agent.id}/profile`)).json() as { profile: typeof reservedProfile };
+    assert.equal((await request(`/v1/agents/${agent.id}/profile`, 'PUT', { ...savedProfile.profile, computer: { ...savedProfile.profile.computer, desktop: 'virtual' } })).status, 200);
+    const takeover = await request(`/v1/agents/${agent.id}/desktop/take-control`, 'POST', { confirm: true });
+    assert.equal(takeover.status, 200);
+    const lease = await takeover.json() as { leaseId: string };
+    const blockedDelete = await request(`/v1/agents/${agent.id}`, 'DELETE');
+    assert.equal(blockedDelete.status, 409);
+    assert.match((await blockedDelete.json() as { error: string }).error, /Release.*browser/);
+    assert.equal((await request(`/v1/agents/${agent.id}/profile`)).status, 200, 'human control keeps the profile and its release identity');
+    assert.equal((await request(`/v1/agents/${agent.id}/desktop/release`, 'POST', { leaseId: lease.leaseId })).status, 200);
     const keeperProfile = draftProfile({ id: 'keeper', name: 'Keeper', role: 'Writer', description: 'Writes', instructions: '', tone: 0, memory: [] });
     const keeperAssignment = { ...keeperProfile, revision: 1, computer: { ...keeperProfile.computer, machineId: reservedProfile.computer.machineId } };
     assert.equal((await request('/v1/agents/keeper/profile', 'PUT', keeperAssignment)).status, 409);
@@ -122,5 +133,57 @@ test('agent HTTP API creates, validates, deletes, and treats browser sync as see
     const routines = await (await request('/v1/routines')).json() as { routines: Array<{ id: string; enabled: number }> };
     assert.equal(routines.routines.find(item => item.id === routine.id)?.enabled, 0);
     assert.ok(existsSync(join(state, 'agents', agent.id, 'profile')));
+
+    const pairing = await (await request('/v1/machines', 'POST', { name: 'Deletion runner', platform: 'linux' })).json() as { code: string };
+    const encryption = await generateRunnerKeyPair();
+    const pairedResponse = await request('/v1/runner/pair', 'POST', { code: pairing.code, encryptionPublicKey: encryption.publicKey, platform: 'linux', capabilities: { container: true, virtualDesktop: true, features: ['execution-quiescence'] } });
+    assert.equal(pairedResponse.status, 201);
+    const paired = await pairedResponse.json() as { machineId: string; token: string };
+    const runnerHeaders = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId, 'Content-Type': 'application/json' };
+    const stored = new Store(join(state, 'state.db')), profiles = new Profiles(stored.db);
+    try {
+      for (const desktop of ['none', 'virtual'] as const) {
+        const id = `remote-delete-${desktop}`;
+        assert.equal((await request('/v1/agents', 'POST', { id, name: 'Remote deletion' })).status, 201);
+        // Seed an already assigned idle agent; migration is covered by its own fixtures.
+        const profile = profiles.get(id)!;
+        const assigned = profiles.save({ ...profile, computer: { ...profile.computer, machineId: paired.machineId, desktop, reserveMachine: true } });
+        stored.db.prepare('UPDATE machines SET reserved_agent_id=?,last_seen_at=? WHERE id=?').run(id, new Date(0).toISOString(), paired.machineId);
+        const offline = await request(`/v1/agents/${id}`, 'DELETE');
+        assert.equal(offline.status, 409);
+        assert.match((await offline.json() as { error: string }).error, /Reconnect/);
+        assert.deepEqual(profiles.get(id), assigned);
+        assert.equal(profiles.isDeleted(id), false);
+        assert.equal(stored.db.prepare('SELECT reserved_agent_id FROM machines WHERE id=?').get(paired.machineId)?.reserved_agent_id, id);
+        assert.equal((await fetch(base + '/v1/runner/heartbeat', { method: 'POST', headers: runnerHeaders, body: '{}' })).status, 200);
+        for (const confirmed of [false, true]) {
+          let settled = false;
+          const deletion = request(`/v1/agents/${id}`, 'DELETE').then(response => { settled = true; return response; });
+          const deadline = Date.now() + 30_000;
+          type CleanupCommand = { id: string; agentId: string; kind: string; payload: { action?: string; quiesce?: boolean; profile?: { id: string } } };
+          let command: CleanupCommand | undefined;
+          while (!command && Date.now() < deadline) {
+            const response = await fetch(base + '/v1/runner/commands', { headers: runnerHeaders });
+            assert.equal(response.status, 200);
+            command = (await response.json() as { commands: CleanupCommand[] }).commands.find(item => item.agentId === id);
+            if (!command) await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          assert.ok(command, 'deletion requests confirmed runner cleanup');
+          assert.equal(settled, false, 'deletion waits for the cleanup acknowledgement');
+          assert.equal(profiles.isDeleted(id), false);
+          assert.equal(command.kind, desktop === 'virtual' ? 'desktop' : 'stop');
+          assert.equal(command.payload.profile?.id, id);
+          if (desktop === 'virtual') assert.equal(command.payload.action, 'reset');
+          else assert.equal(command.payload.quiesce, true);
+          const receipt = await fetch(`${base}/v1/runner/${desktop === 'virtual' ? 'desktop' : 'commands'}/${command.id}/complete`, { method: 'POST', headers: runnerHeaders, body: JSON.stringify({ result: { ok: confirmed } }) });
+          assert.equal(receipt.status, 200);
+          const result = await deletion;
+          assert.equal(result.status, confirmed ? 200 : desktop === 'virtual' ? 400 : 409);
+          assert.equal(profiles.isDeleted(id), confirmed);
+          assert.deepEqual(profiles.get(id), confirmed ? null : assigned);
+          assert.equal(stored.db.prepare('SELECT reserved_agent_id FROM machines WHERE id=?').get(paired.machineId)?.reserved_agent_id, confirmed ? null : id);
+        }
+      }
+    } finally { stored.db.close(); }
   } finally { child.kill('SIGTERM'); }
 });

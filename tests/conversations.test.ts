@@ -8,12 +8,13 @@ import { spawn } from 'node:child_process';
 import { Store, SCHEMA_VERSION } from '../runtime/db';
 import { Profiles } from '../runtime/profiles';
 import { Conversations, ConversationError } from '../runtime/conversations';
+import { Messaging } from '../runtime/messaging';
 
 function fixture() {
   const store = new Store(':memory:'), profiles = new Profiles(store.db);
   for (const id of ['atlas', 'scout', 'audit', 'solo', 'a', 'b', 'c', 'd', 'e']) profiles.create({ id, name: id });
   const conversations = new Conversations(store.db, profiles, { sharesActiveTeam: (a, b) => a === b });
-  return { store, conversations };
+  return { store, profiles, conversations };
 }
 const agents = [{ kind: 'agent' as const, id: 'atlas' }, { kind: 'agent' as const, id: 'scout' }];
 
@@ -49,9 +50,10 @@ test('group storage, sender-scoped dedupe, mentions, fan-out, paging, and remova
     assert.equal(group.members.length, 4); assert.equal(c.listConversations('group').length, 1); assert.equal(c.listConversations('direct').length, 0);
     const message = c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: '@atlas @outsider', mentions: ['scout', 'outsider'], idempotencyKey: 'retry' });
     assert.deepEqual(JSON.parse(message.mentions_json), ['atlas', 'scout']); assert.match(message.id, /^[0-9a-f-]{36}$/);
-    const retry = c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'changed', idempotencyKey: 'retry' });
+    const retry = c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: '@atlas @outsider', idempotencyKey: 'retry' });
     assert.equal(retry.id, message.id);
-    assert.deepEqual(c.postMessageWithStatus({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'retry', idempotencyKey: 'retry' }), { message, created: false });
+    assert.deepEqual(c.postMessageWithStatus({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: '@atlas @outsider', idempotencyKey: 'retry' }), { message, created: false });
+    assert.throws(() => c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'changed', idempotencyKey: 'retry' }), (error: unknown) => error instanceof ConversationError && error.status === 409);
     assert.deepEqual(store.db.prepare('SELECT recipient_id FROM message_deliveries WHERE message_id=? ORDER BY recipient_id').all(message.id).map(row => row.recipient_id), ['atlas', 'scout']);
     const { message: reply, created } = c.postMessageWithStatus({ conversationId: group.id, sender: agents[0], body: 'Answer', idempotencyKey: 'retry', inReplyTo: message.id });
     assert.equal(created, true);
@@ -79,6 +81,62 @@ test('message and delivery fan-out roll back together on a failed write', () => 
     assert.throws(() => c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'Atomic' }), /delivery failed/);
     assert.equal(c.listMessages(group.id).length, 0);
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM message_deliveries').get()!.n, 0);
+  } finally { store.db.close(); }
+});
+
+test('observers retain read access but cannot post and lose outstanding speaking deliveries', () => {
+  const { store, conversations: c } = fixture();
+  try {
+    const group = c.createConversation({ kind: 'group', members: agents });
+    const first = c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'First' });
+    store.db.prepare("UPDATE message_deliveries SET state='delivered',consumed_run_id='active-turn' WHERE message_id=? AND recipient_id='scout'").run(first.id);
+    c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'Second' });
+    c.addMember(group.id, { kind: 'agent', id: 'scout', role: 'observer' });
+    assert.equal(c.getConversation(group.id).members.find(member => member.participant_id === 'scout')!.role, 'observer');
+    assert.equal(c.listMessages(group.id).length, 2);
+    assert.throws(() => c.postMessage({ conversationId: group.id, sender: { kind: 'agent', id: 'scout' }, body: 'No speaking permission' }), (error: unknown) => error instanceof ConversationError && error.status === 403);
+    assert.ok(store.db.prepare("SELECT state FROM message_deliveries WHERE recipient_id='scout'").all().every(row => row.state === 'dropped'));
+    c.addMember(group.id, agents[1]);
+    assert.ok(store.db.prepare("SELECT state FROM message_deliveries WHERE recipient_id='scout'").all().every(row => row.state === 'dropped'), 'restoring membership must not resurrect old deliveries');
+  } finally { store.db.close(); }
+});
+
+test('deleting an agent drops its memberships and deliveries while remaining group recipients can run', () => {
+  const { store, profiles, conversations: c } = fixture();
+  try {
+    const group = c.createConversation({ kind: 'group', members: agents }), onlyDeleted = c.createConversation({ kind: 'group', members: [agents[0]] });
+    const first = c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'First' });
+    store.db.prepare("UPDATE message_deliveries SET state='delivered',consumed_run_id='old-turn' WHERE message_id=? AND recipient_id='atlas'").run(first.id);
+    c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'Second' });
+    const history = c.postMessage({ conversationId: group.id, sender: agents[0], body: 'Preserved history' });
+    c.setSessionId(group.id, 'atlas', 'old-session');
+    profiles.delete('atlas');
+    const memberships = store.db.prepare("SELECT removed_at,session_id FROM conversation_members WHERE participant_kind='agent' AND participant_id='atlas'").all();
+    assert.equal(memberships.length, 2); assert.ok(memberships.every(row => row.removed_at && row.session_id === null));
+    assert.ok(store.db.prepare("SELECT state FROM message_deliveries WHERE recipient_id='atlas'").all().every(row => row.state === 'dropped'));
+    assert.ok(c.listMessages(group.id).some(message => message.id === history.id && message.body === 'Preserved history'));
+    assert.equal(c.getConversation(onlyDeleted.id).members.filter(member => member.participant_kind === 'agent').length, 0);
+    const posted = c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'Continue with the remaining agent' });
+    const messaging = new Messaging(store, c, input => {
+      assert.ok(profiles.get(input.agentId), 'deleted agents must never reach run admission');
+      const stamp = new Date().toISOString(), run = { id: crypto.randomUUID(), agent_id: input.agentId, conversation_id: input.conversationId, prompt: input.prompt, state: 'queued' as const, session_id: null, parent_run_id: null, depth: 0, created_at: stamp, updated_at: stamp, result: null, error: null };
+      store.createRun(run); return run;
+    });
+    assert.deepEqual(messaging.schedule(group.id, c.getConversation(group.id).members.filter(member => member.participant_kind === 'agent').map(member => member.participant_id)).map(turn => turn.agentId), ['scout']);
+    assert.equal(store.db.prepare("SELECT state FROM message_deliveries WHERE message_id=? AND recipient_id='scout'").get(posted.id)!.state, 'delivered');
+  } finally { store.db.close(); }
+});
+
+test('failed delivery cleanup rolls agent deletion and conversation membership back together', () => {
+  const { store, profiles, conversations: c } = fixture();
+  try {
+    const group = c.createConversation({ kind: 'group', members: agents });
+    c.postMessage({ conversationId: group.id, sender: { kind: 'user', id: 'user' }, body: 'Pending' });
+    store.db.exec("CREATE TRIGGER reject_cleanup BEFORE UPDATE ON message_deliveries BEGIN SELECT RAISE(ABORT,'cleanup failed'); END");
+    assert.throws(() => profiles.delete('atlas'), /cleanup failed/);
+    assert.ok(profiles.get('atlas')); assert.equal(profiles.isDeleted('atlas'), false);
+    assert.ok(c.getConversation(group.id).members.some(member => member.participant_id === 'atlas'));
+    assert.equal(store.db.prepare("SELECT state FROM message_deliveries WHERE recipient_id='atlas'").get()!.state, 'pending');
   } finally { store.db.close(); }
 });
 
@@ -113,7 +171,7 @@ test('agent adds require the moderator and target to share a team; internal conv
   } finally { store.db.close(); }
 });
 
-test('conversation HTTP contract and explicit per-member session resume in mock mode', async () => {
+test('conversation HTTP contract preserves group membership and fresh per-turn sessions', async () => {
   const state = mkdtempSync(join(tmpdir(), 'oh-conversation-http-')), port = 14331, base = `http://127.0.0.1:${port}`;
   const child = spawn(process.execPath, ['--import', 'tsx', 'runtime/service.ts'], { cwd: join(import.meta.dirname, '..'), env: { ...process.env, OPEN_HARNESS_MOCK: '1', OPEN_HARNESS_STATE_DIR: state, OPEN_HARNESS_PORT: String(port) }, stdio: 'pipe' });
   let output = ''; child.stderr!.on('data', chunk => { output += String(chunk); }); child.stdout!.on('data', chunk => { output += String(chunk); });
@@ -142,8 +200,9 @@ test('conversation HTTP contract and explicit per-member session resume in mock 
     const turn = await waitRun(scheduledRuns[0].runId);
     assert.equal(turn.state, 'completed');
     const runsBeforeReplay = ((await request('/v1/runs')).runs as Array<{ id: string }>).map(run => run.id);
-    const replay = await request(`/v1/conversations/${id}/messages`, 'POST', { body: 'retry', idempotencyKey: 'one' }, 201);
+    const replay = await request(`/v1/conversations/${id}/messages`, 'POST', { body: '@atlas hello', idempotencyKey: 'one' }, 201);
     assert.deepEqual(replay, { ...message, scheduledRuns: [] });
+    await request(`/v1/conversations/${id}/messages`, 'POST', { body: 'Changed draft', idempotencyKey: 'one' }, 409);
     assert.deepEqual(((await request('/v1/runs')).runs as Array<{ id: string }>).map(run => run.id), runsBeforeReplay);
     const replies = (await request(`/v1/conversations/${id}/messages?after=${message.seq}`)).messages as Array<Record<string, unknown>>;
     assert.equal(replies.length, 1);
@@ -175,12 +234,16 @@ test('conversation HTTP contract and explicit per-member session resume in mock 
       return { created, current: await waitRun(String(created.id)) };
     }
     assert.ok(turn.session_id);
-    const first = await run('atlas', id); assert.equal(first.created.session_id, turn.session_id); assert.ok(first.current.session_id);
+    const first = await run('atlas', id); assert.equal(first.created.session_id, null); assert.ok(first.current.session_id); assert.notEqual(first.current.session_id, turn.session_id);
     const detail = await request(`/v1/conversations/${id}`);
     assert.equal((detail.members as Array<{ participant_id: string; session_id: string }>).find(m => m.participant_id === 'atlas')!.session_id, first.current.session_id);
-    assert.equal((await run('atlas', id)).created.session_id, first.current.session_id);
+    const next = await run('atlas', id); assert.equal(next.created.session_id, null); assert.notEqual(next.current.session_id, first.current.session_id);
     assert.equal((await run('scout', id)).created.session_id, null);
     const fresh = await run('atlas'); assert.equal(fresh.created.session_id, null);
     const direct = await request(`/v1/conversations/${fresh.current.conversation_id}`); assert.equal(direct.kind, 'direct'); assert.equal((direct.members as unknown[]).length, 2);
+    const history = (await request('/v1/conversations')).conversations as Array<{ id: string; agentId: string; runs: unknown[] }>;
+    assert.ok(history.every(item => typeof item.agentId === 'string' && Array.isArray(item.runs)));
+    assert.ok(history.some(item => item.id === fresh.current.conversation_id));
+    assert.ok(history.every(item => item.id !== id), 'group turns do not replace direct conversation history');
   } finally { child.kill('SIGTERM'); }
 });

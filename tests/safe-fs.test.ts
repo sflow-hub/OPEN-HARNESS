@@ -321,3 +321,36 @@ test('forced path-fallback rmrf refuses a tree holding a nested symlink', t => {
   assert.ok(lstatSync(join(anchor, 'tree', 'a', 'link.txt')).isSymbolicLink());
   assert.equal(readFileSync(join(outside, 'target.txt'), 'utf8'), 'orig');
 });
+
+test('path fallback refuses static parent and leaf links without touching their targets', t => {
+  enableHooks(t); process.env.OPEN_HARNESS_SAFE_FS_MODE = 'path';
+  t.after(() => { delete process.env.OPEN_HARNESS_SAFE_FS_MODE; });
+  const { anchor, outside } = scene(t);
+  symlinkSync(outside, join(anchor, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(join(outside, 'leaf.txt'), join(anchor, 'leaf.txt'));
+  for (const rel of ['linked/leaf.txt', 'leaf.txt']) {
+    assert.throws(() => readInside(anchor, rel, { maxBytes: 100 }), isSafeFs('symlink'));
+    assert.throws(() => writeInside(anchor, rel, 'overwrite', { maxBytes: 100 }), isSafeFs('symlink'));
+  }
+  outsideIntact(outside);
+  assert.equal(statInside(anchor, 'leaf.txt')?.isSymbolicLink, true);
+});
+
+test('path fallback pre-scans removal limits and exclusive writes preserve existing content', t => {
+  enableHooks(t); process.env.OPEN_HARNESS_SAFE_FS_MODE = 'path';
+  t.after(() => { delete process.env.OPEN_HARNESS_SAFE_FS_MODE; });
+  const root = tmp(t), anchor = join(root, 'anchor'); mkdirSync(join(anchor, 'tree'), { recursive: true });
+  writeFileSync(join(anchor, 'tree', 'a'), 'a'); writeFileSync(join(anchor, 'tree', 'b'), 'b');
+  assert.throws(() => rmrfInside(anchor, 'tree', { maxEntries: 1, maxDepth: 1 }), isSafeFs('too-large'));
+  assert.deepEqual(readdirSync(join(anchor, 'tree')), ['a', 'b']);
+  assert.throws(() => writeInside(anchor, 'tree/a', 'changed', { maxBytes: 100, exclusive: true }), isSafeFs('conflict'));
+  assert.equal(readFileSync(join(anchor, 'tree', 'a'), 'utf8'), 'a');
+});
+
+test('path fallback refuses FIFO reads and writes without blocking', { skip: process.platform === 'win32' }, t => {
+  const root = tmp(t), anchor = join(root, 'anchor'); mkdirSync(anchor);
+  assert.equal(spawnSync('mkfifo', [join(anchor, 'pipe')]).status, 0);
+  const script = `import { readInside, writeInside } from ${JSON.stringify(new URL('../runtime/safe-fs.ts', import.meta.url).href)}; import assert from 'node:assert/strict'; for (const action of [() => readInside(process.argv[1], 'pipe', {maxBytes:100}), () => writeInside(process.argv[1], 'pipe', 'x', {maxBytes:100})]) assert.throws(action, e => e.code === 'not-regular');`;
+  const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, anchor], { encoding: 'utf8', timeout: 10_000, env: { ...process.env, OPEN_HARNESS_SAFE_FS_TEST_HOOKS: '1', OPEN_HARNESS_SAFE_FS_MODE: 'path' } });
+  assert.ifError(result.error); assert.equal(result.status, 0, result.stderr);
+});

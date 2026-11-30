@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { TeamStore } from './teams';
 import { DEFAULT_BOARD, DEFAULT_COMPUTER, DEFAULT_NETWORK, DEFAULT_MODEL, draftProfile, normalizeToolIds, runToolGrants, TASK_TOOL, type AgentProfile, type ComputerConfig, type ModelChoice } from '../lib/agent-profile';
 import type { Agent } from '../lib/types';
+import { isSandboxedComputer, UNSANDBOXED_COMPUTER_MESSAGE } from '../lib/agent-profile';
 
 export class ProfileError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 export function validId(id: string) { if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id)) throw new ProfileError('Invalid agent ID.'); return id; }
@@ -14,6 +15,7 @@ export function validateModel(value: ModelChoice): ModelChoice {
   if (!value || typeof value !== 'object') throw new ProfileError('Choose a model.');
   const model = { provider: short(value.provider, 'Provider', 100, true), model: short(value.model, 'Model ID', 200, true), credentialRef: short(value.credentialRef, 'Credential reference', 80), baseUrl: short(value.baseUrl, 'Endpoint', 2000) };
   if (model.credentialRef && !/^[A-Z][A-Z0-9_]+$/.test(model.credentialRef)) throw new ProfileError('Credential references must use uppercase letters, digits, and underscores.');
+  if (model.provider === 'openai-codex' && model.baseUrl) throw new ProfileError('Codex OAuth uses its managed ChatGPT connection. Choose Local / custom server for a custom endpoint.');
   if (model.baseUrl) { let url: URL; try { url = new URL(model.baseUrl); } catch { throw new ProfileError('Enter a valid endpoint URL.'); } if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new ProfileError('Endpoint must be HTTP(S), without embedded credentials, query, or fragment.'); }
   return model;
 }
@@ -47,8 +49,7 @@ export function validateProfile(value: AgentProfile): AgentProfile {
   });
   const computerInput = (value.computer || DEFAULT_COMPUTER) as ComputerConfig;
   if (!['private', 'folders', 'direct'].includes(computerInput.access) || !['none', 'virtual', 'existing'].includes(computerInput.desktop)) throw new ProfileError('Choose a valid computer access and desktop mode.');
-  if (computerInput.desktop === 'existing' && computerInput.access !== 'direct') throw new ProfileError('Existing desktop control requires direct computer access.');
-  if (computerInput.desktop === 'virtual' && computerInput.access === 'direct') throw new ProfileError('A private virtual desktop requires an isolated workspace.');
+  if (!isSandboxedComputer(computerInput)) throw new ProfileError(UNSANDBOXED_COMPUTER_MESSAGE);
   const networkInput = computerInput.network === undefined ? DEFAULT_NETWORK : computerInput.network;
   if (!networkInput || !['none', 'allowlist', 'open'].includes(networkInput.mode)) throw new ProfileError('Choose a valid network access mode.');
   if (!Array.isArray(networkInput.allow) || networkInput.allow.length > 50) throw new ProfileError('Allowed hosts must be an array of at most 50 hosts.');
@@ -60,6 +61,11 @@ export function validateProfile(value: AgentProfile): AgentProfile {
     return { id: short(folder.id || crypto.randomUUID(), 'Folder ID', 100, true), path: folder.path.trim(), mode: folder.mode };
   });
   const computer: ComputerConfig = { machineId: short(computerInput.machineId || 'local', 'Machine', 100, true), access: computerInput.access, desktop: computerInput.desktop, reserveMachine: Boolean(computerInput.reserveMachine), network, folders: computerInput.access === 'folders' ? folders : [], resources: { cpu: Math.round(resources.cpu * 100) / 100, memoryMb: Math.round(resources.memoryMb), concurrency: resources.concurrency } };
+  if (computerInput.browserSessionTeamId) {
+    if (typeof computerInput.browserSessionTeamId !== 'string') throw new ProfileError('Choose a valid browser sharing team.');
+    computer.browserSessionTeamId = validId(computerInput.browserSessionTeamId);
+    if (computer.desktop !== 'virtual') throw new ProfileError('Shared browser sessions require a private agent desktop.');
+  }
   const board = { ...DEFAULT_BOARD, ...(value.board || {}) };
   if (![board.assignOthers, board.dispatch, board.manageProjects].every(permission => typeof permission === 'boolean')) throw new ProfileError('Invalid board permissions.');
   return { id: validId(value.id), revision: value.revision, name: short(value.name, 'Name', 30, true).trim(), role: short(value.role, 'Role', 60, true).trim(), description: short(value.description, 'Description', 180), tone: value.tone, prompt: { enabled: value.prompt.enabled, text: short(value.prompt.text, 'System prompt', 12000) }, model: { ...validateModel(value.model.inherit ? { ...DEFAULT_MODEL, ...value.model, model: value.model.model || DEFAULT_MODEL.model } : value.model), inherit: value.model.inherit }, allowedTools: [...new Set([...normalizeToolIds(value.allowedTools, connectors.map(connector => connector.name)), TASK_TOOL])].filter(id => computer.desktop !== 'none' || id !== 'computer_use'), board, connectors, computer };
@@ -96,6 +102,8 @@ export class Profiles {
       if (this.db.prepare("SELECT 1 FROM runs WHERE agent_id=? AND (state IN ('queued','running') OR state GLOB 'waiting_*') LIMIT 1").get(id)) throw new ProfileError('Stop this agent’s active runs before deleting it.', 409);
       teams.removeAgent(id);
       const now = new Date().toISOString();
+      this.db.prepare("UPDATE conversation_members SET removed_at=?,session_id=NULL WHERE participant_kind='agent' AND participant_id=? AND removed_at IS NULL").run(now, id);
+      this.db.prepare("UPDATE message_deliveries SET state='dropped',updated_at=? WHERE recipient_kind='agent' AND recipient_id=? AND state IN ('pending','delivered')").run(now, id);
       this.db.prepare('INSERT INTO agent_tombstones VALUES(?,?)').run(id, now);
       this.db.prepare('DELETE FROM agent_profiles WHERE id=?').run(id);
       this.db.prepare('DELETE FROM agents WHERE id=?').run(id);
@@ -107,30 +115,40 @@ export class Profiles {
   list(): AgentProfile[] { return (this.db.prepare('SELECT json FROM agent_profiles ORDER BY rowid').all() as Array<{ json: string }>).map(row => this.get(JSON.parse(row.json).id)!).filter(Boolean); }
   defaults(): { model: ModelChoice; revision: number } { const row = this.db.prepare('SELECT revision,json FROM workspace_settings WHERE id=1').get() as { revision: number; json: string } | undefined; return row ? { model: validateModel(JSON.parse(row.json)), revision: row.revision } : { model: DEFAULT_MODEL, revision: 0 }; }
   setDefaults(model: ModelChoice, revision: number) { const current = this.defaults(); if (revision !== current.revision) throw new ProfileError('Workspace settings changed elsewhere. Reload before saving.', 409); this.db.prepare('INSERT INTO workspace_settings VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,json=excluded.json').run(revision + 1, JSON.stringify({ ...validateModel(model), allowDirectAccess: this.security().allowDirectAccess })); return this.defaults(); }
-  security(): { allowDirectAccess: boolean; revision: number } { const row = this.db.prepare('SELECT revision,json FROM workspace_settings WHERE id=1').get() as { revision: number; json: string } | undefined; return { allowDirectAccess: row ? JSON.parse(row.json).allowDirectAccess === true : false, revision: row?.revision ?? 0 }; }
+  security(): { allowDirectAccess: boolean; revision: number } { const row = this.db.prepare('SELECT revision,json FROM workspace_settings WHERE id=1').get() as { revision: number; json: string } | undefined; return { allowDirectAccess: false, revision: row?.revision ?? 0 }; }
   setSecurity(allowDirectAccess: boolean, revision: number, confirm?: boolean) {
     if (revision !== this.security().revision) throw new ProfileError('Workspace settings changed elsewhere. Reload before saving.', 409);
     if (typeof allowDirectAccess !== 'boolean') throw new ProfileError('Choose whether to allow direct computer access.');
-    if (allowDirectAccess && confirm !== true) throw new ProfileError('Confirm that direct access gives the agent a shell on that computer.');
+    void confirm; if (allowDirectAccess) throw new ProfileError(UNSANDBOXED_COMPUTER_MESSAGE);
     this.db.prepare('INSERT INTO workspace_settings VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,json=excluded.json').run(revision + 1, JSON.stringify({ ...this.defaults().model, allowDirectAccess }));
     return this.security();
   }
-  checkDirect(computer: AgentProfile['computer']) { if (computer.access === 'direct' && !this.security().allowDirectAccess) throw new ProfileError('Direct computer access is disabled. Enable Allow direct computer access in Workspace settings → Security.', 403); }
+  checkDirect(computer: AgentProfile['computer']) { if (!isSandboxedComputer(computer)) throw new ProfileError(UNSANDBOXED_COMPUTER_MESSAGE); }
   effective(profile: AgentProfile): ModelChoice { const source = profile.model.inherit ? this.defaults().model : profile.model; return { provider: source.provider, model: source.model, credentialRef: source.credentialRef, baseUrl: source.baseUrl }; }
-  save(input: AgentProfile) {
+  validateBrowserSharing(profile: AgentProfile) {
+    const teamId = profile.computer.browserSessionTeamId;
+    if (!teamId) return;
+    const available = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_members'").get();
+    if (!available || !this.db.prepare('SELECT 1 FROM team_members JOIN teams ON teams.id=team_members.team_id WHERE team_id=? AND agent_id=? AND teams.retired_at IS NULL').get(teamId, profile.id)) throw new ProfileError('Shared browser access requires current membership in an active team.', 409);
+    if (this.list().some(other => other.id !== profile.id && other.computer.browserSessionTeamId === teamId && other.computer.machineId !== profile.computer.machineId)) throw new ProfileError('Agents sharing browser logins must use the same computer. Leave browser sharing before moving this agent.', 409);
+  }
+  save(input: AgentProfile, deferComputer = false, onSaved?: (profile:AgentProfile)=>void) {
     const profile = validateProfile(input), current = this.get(profile.id);
-    this.checkDirect(profile.computer);
+    this.validateBrowserSharing(profile);
     if (this.isDeleted(profile.id)) throw new ProfileError('This agent was deleted.', 409);
     if (profile.revision !== (current?.revision || 0)) throw new ProfileError('This profile was changed elsewhere. Reload the saved profile before saving again; your draft is still here.', 409);
+    // A transfer validates the destination now but keeps the current assignment until verification.
+    // This also preserves a blocked legacy profile if conversion to a remote sandbox fails.
+    if (deferComputer && current) profile.computer = current.computer;
     profile.revision++;
     this.db.exec('BEGIN IMMEDIATE');
-    try { this.db.prepare('INSERT INTO agent_profiles VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,json=excluded.json').run(profile.id, profile.revision, JSON.stringify(profile)); this.db.prepare('INSERT INTO profile_revisions VALUES(?,?,?)').run(profile.id, profile.revision, JSON.stringify(profile)); this.db.prepare(`INSERT INTO agents(id,name,role,instructions,config_json,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,role=excluded.role,instructions=excluded.instructions,updated_at=excluded.updated_at`).run(profile.id, profile.name, profile.role, profile.prompt.text, '{}', new Date().toISOString()); this.db.exec('COMMIT'); } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    try { this.db.prepare('INSERT INTO agent_profiles VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,json=excluded.json').run(profile.id, profile.revision, JSON.stringify(profile)); this.db.prepare('INSERT INTO profile_revisions VALUES(?,?,?)').run(profile.id, profile.revision, JSON.stringify(profile)); this.db.prepare(`INSERT INTO agents(id,name,role,instructions,config_json,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,role=excluded.role,instructions=excluded.instructions,updated_at=excluded.updated_at`).run(profile.id, profile.name, profile.role, profile.prompt.text, '{}', new Date().toISOString()); onSaved?.(profile); this.db.exec('COMMIT'); } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return profile;
   }
   applyTransferredProfile(input: AgentProfile) {
     const current = this.get(input.id); if (!current) throw new ProfileError('Agent profile not found.', 404);
     const profile = validateProfile({ ...input, revision: current.revision });
-    this.checkDirect(profile.computer);
+    this.validateBrowserSharing(profile);
     this.db.exec('BEGIN IMMEDIATE');
     try { this.db.prepare('UPDATE agent_profiles SET json=? WHERE id=?').run(JSON.stringify(profile), profile.id); this.db.prepare('UPDATE profile_revisions SET json=? WHERE agent_id=? AND revision=?').run(JSON.stringify(profile), profile.id, profile.revision); this.db.prepare('UPDATE agents SET name=?,role=?,instructions=?,updated_at=? WHERE id=?').run(profile.name, profile.role, profile.prompt.text, new Date().toISOString(), profile.id); this.db.exec('COMMIT'); } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return profile;
@@ -144,7 +162,7 @@ export class Profiles {
     if (!agent.profile) draft.connectors = legacy.map(c => ({ id: c.id, name: c.name, command: c.command, args: JSON.parse(c.args_json), secretRef: c.secret_ref || '', enabled: Boolean(c.enabled) }));
     return this.save(draft);
   }
-  snapshot(runId: string, profile: AgentProfile) { const allowedTools = runToolGrants(profile);
+  snapshot(runId: string, profile: AgentProfile) { this.validateBrowserSharing(profile); const allowedTools = runToolGrants(profile);
     const value = { ...profile, allowedTools, effectiveModel: this.effective(profile), workspaceRevision: this.defaults().revision }; this.db.prepare('INSERT INTO run_profiles VALUES(?,?,?,?)').run(runId, profile.id, profile.revision, JSON.stringify(value)); return value; }
   runSnapshot(runId: string): (AgentProfile & { effectiveModel: ModelChoice }) | null { const row = this.db.prepare('SELECT json FROM run_profiles WHERE run_id=?').get(runId) as { json: string } | undefined; return row ? JSON.parse(row.json) : null; }
 }

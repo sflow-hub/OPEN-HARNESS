@@ -17,7 +17,7 @@ function age(ms: number) {
 
 // refreshKey changes when the page sees a new or answered approval in a run it follows, so the
 // list catches up without waiting for the next poll.
-export default function ApprovalsInbox({ client, refreshKey, onCount, onResolved }: { client: ControlClient; refreshKey: number; onCount: (count: number) => void; onResolved: (approvalId: string) => void }) {
+export default function ApprovalsInbox({ client, refreshKey, onCountStart, onCount, onResolved }: { client: ControlClient; refreshKey: number; onCountStart: () => number; onCount: (ticket: number, count: number) => void; onResolved: (approvalId: string, runId: string) => void }) {
   const [filter, setFilter] = useState<Filter>("pending");
   const [items, setItems] = useState<ApprovalItem[] | null>(null);
   // A decision is always followed by a refresh, so its error must survive that refresh's success.
@@ -28,29 +28,37 @@ export default function ApprovalsInbox({ client, refreshKey, onCount, onResolved
   // request for the filter on screen may update the list. The filter is read from the ref, not a
   // closure, so a decision that finishes after a switch reloads the view now shown.
   const generation = useRef(0);
+  const mounted = useRef(false);
   const shown = useRef<Filter>("pending");
   // A decision's error belongs to the view it was made in; a switch or a newer decision makes it stale.
   const decisionEpoch = useRef(0);
   const choose = (next: Filter) => { if (next === shown.current) return; shown.current = next; generation.current++; decisionEpoch.current++; setItems(null); setLoadError(""); setDecisionError(""); setFilter(next); };
 
   const refresh = useCallback(async () => {
-    const id = ++generation.current, target = shown.current;
+    if (!mounted.current) return;
+    const id = ++generation.current, target = shown.current, ticket = onCountStart();
     const latest = () => id === generation.current && shown.current === target;
     try {
       const value = await client.listApprovals({ state: target, limit: 100 });
       if (!latest()) return;
-      setItems(value.approvals); onCount(value.pendingCount); setLoadError("");
+      setItems(value.approvals); onCount(ticket, value.pendingCount); setLoadError("");
     } catch (cause) {
       if (!latest()) return;
       setItems(current => current ?? []);
       setLoadError(cause instanceof Error ? cause.message : "Approvals could not be loaded.");
     }
-  }, [client, onCount]);
+  }, [client, onCount, onCountStart]);
   useEffect(() => {
     // The coordinator is the source of truth; load on mount, filter change and page events.
+    mounted.current = true;
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, POLL_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer); mounted.current = false;
+      // Invalidate every outstanding request, including those started after this effect.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      generation.current++;
+    };
   }, [refresh, refreshKey, filter]);
 
   const resolve = async (item: ApprovalItem, decision: "approve" | "deny") => {
@@ -58,7 +66,7 @@ export default function ApprovalsInbox({ client, refreshKey, onCount, onResolved
     setBusy(item.id); setDecisionError("");
     try {
       await client.resolveApproval(item.runId, item.id, decision);
-      onResolved(item.id);
+      onResolved(item.id, item.runId);
     } catch (cause) {
       if (epoch === decisionEpoch.current) setDecisionError((cause as { status?: number }).status === 409 ? "This approval is no longer pending." : cause instanceof Error ? cause.message : "Could not send that decision.");
     } finally {
@@ -90,7 +98,8 @@ export default function ApprovalsInbox({ client, refreshKey, onCount, onResolved
       : <ul className="file-table approvals-list" aria-label={filter === "pending" ? "Pending approvals" : "Approval history"}>
         {items.map(item => {
           const tool = item.summary.toolName || "Tool request";
-          const outcome = item.state === "expired" ? "Expired" : STATE_LABEL[item.decision || ""] || "Resolved";
+          const awaiting = item.state === "submitting" || item.state === "submitted";
+          const outcome = item.state === "submitting" ? "Sending decision…" : item.state === "submitted" ? "Waiting for computer confirmation" : item.state === "expired" ? "Expired" : STATE_LABEL[item.decision || ""] || "Resolved";
           return <li className="file-table-row approval-row" key={item.id} aria-label={`${item.agentName}: ${tool}`}>
             <div className="file-name">
               <ShieldCheck size={20} />
@@ -105,7 +114,7 @@ export default function ApprovalsInbox({ client, refreshKey, onCount, onResolved
                 <button className="subtle-button" disabled={busy !== null} aria-label={`Deny ${tool} for ${item.agentName}`} onClick={() => void resolve(item, "deny")}>Deny</button>
                 <button className="light-button" disabled={busy !== null} aria-label={`Approve ${tool} for ${item.agentName}`} onClick={() => void resolve(item, "approve")}>{busy === item.id && <LoaderCircle className="spin" size={14} />} Approve</button>
               </div>
-              : <span className={`run-pill ${item.state === "expired" ? "cancelled" : item.decision === "deny" ? "failed" : "completed"}`}>{outcome}</span>}
+              : <span className={`run-pill ${awaiting ? "waiting_approval" : item.state === "expired" ? "cancelled" : item.decision === "deny" ? "failed" : "completed"}`}>{outcome}</span>}
           </li>;
         })}
       </ul>}

@@ -288,3 +288,59 @@ test('a denied approval moves to history and a slow history load never replaces 
   await expect(denied).toContainText('Denied');
   await expect(denied.getByRole('button')).toHaveCount(0);
 });
+
+test('an older inbox count cannot replace a newer badge poll', async ({ page }, testInfo) => {
+  await page.clock.install();
+  let holdInbox = false, currentCount = 7, release!: () => void, captured!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const capture = new Promise<void>(resolve => { captured = resolve; });
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type' };
+  await page.route(url => url.pathname === '/v1/approvals', async route => {
+    const url = new URL(route.request().url());
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    const pendingCount = currentCount;
+    if (holdInbox && url.searchParams.get('limit') === '100') { captured(); await held; }
+    await route.fulfill({ headers: cors, json: { approvals: [], pendingCount } });
+  });
+  await page.reload();
+  await expect(page.getByRole('button', { name: `Edit ${agent.name} profile` })).toBeVisible();
+  await page.clock.pauseAt(new Date(Date.now() + 1_000));
+  await openNav(page, testInfo.project.name === 'mobile');
+  const nav = page.getByRole('button', { name: /^Approvals/ });
+  await expect(nav).toHaveAccessibleName('Approvals 7');
+  await nav.click();
+  await expect(page.getByRole('heading', { name: 'Nothing is waiting for you.' })).toBeVisible();
+  await openNav(page, testInfo.project.name === 'mobile');
+  try {
+    holdInbox = true;
+    // The inbox refresh begins at ten seconds; the later badge poll begins at fifteen.
+    await page.clock.runFor(10_100);
+    await capture;
+    currentCount = 0;
+    const badge = page.waitForResponse(response => new URL(response.url()).pathname === '/v1/approvals' && new URL(response.url()).searchParams.get('limit') === '1');
+    await page.clock.runFor(5_000);
+    await badge;
+    await expect(nav).toHaveAccessibleName('Approvals');
+    const delivered = page.waitForEvent('requestfinished', request => new URL(request.url()).pathname === '/v1/approvals' && new URL(request.url()).searchParams.get('limit') === '100');
+    release();
+    await delivered;
+    await page.clock.runFor(100);
+    expect(await nav.getAttribute('class')).toContain('active');
+    expect((await nav.textContent())?.replace(/\s+/g, ' ').trim()).toBe('Approvals');
+  } finally { release(); await page.unrouteAll({ behavior: 'wait' }); }
+});
+
+test('submitted decisions stay outstanding without offering a second decision', async ({ page }, testInfo) => {
+  await page.route(url => url.pathname === '/v1/approvals', route => route.fulfill({
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    json: { pendingCount: 2, approvals: ['submitting', 'submitted'].map((state, index) => ({ id: `inflight-${index}`, runId: 'run-inflight', agentId: agent.id, agentName: agent.name, conversationId: 'conversation-inflight', runState: 'waiting_approval', runCreatedAt: new Date().toISOString(), state, decision: null, createdAt: new Date().toISOString(), resolvedAt: null, ageMs: 0, summary: { toolName: `Tool ${index}`, description: 'The computer has not acknowledged the decision.' } })) },
+  }));
+  await openNav(page, testInfo.project.name === 'mobile');
+  await page.getByRole('button', { name: /^Approvals/ }).click();
+  const list = page.getByRole('list', { name: 'Pending approvals' });
+  await expect(list.locator('.run-pill').filter({ hasText: 'Sending decision…' })).toHaveCount(1);
+  await expect(list.locator('.run-pill').filter({ hasText: 'Waiting for computer confirmation' })).toHaveCount(1);
+  await expect(list.getByRole('button', { name: /Approve|Deny/ })).toHaveCount(0);
+  await openNav(page, testInfo.project.name === 'mobile');
+  await expect(page.getByRole('button', { name: /^Approvals/ })).toHaveAccessibleName('Approvals 2');
+});

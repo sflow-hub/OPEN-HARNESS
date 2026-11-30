@@ -1,5 +1,7 @@
 # Group chat, server-side conversations, and async messaging
 
+This document preserves the earlier design and branch implementation notes. Current integration retains disabled native Direct Computer Access and Existing desktop modes; network policy is metadata only. Source code and `runtime/VERIFICATION.md` determine implemented behavior and completed acceptance. Historical line numbers and future proposals below are not current release claims.
+
 Targets `0.4.0-beta.x`. Much of this design has shipped; the Implementation status section
 below records what is in the tree and what is not.
 Scope: conversations shared by multiple agents + the user, a turn policy for who speaks
@@ -532,16 +534,13 @@ Column adds use the existing `addColumn` helper, which is a no-op when the colum
 (`runtime/db.ts:45`–`50`); the new tables follow the `CREATE TABLE IF NOT EXISTS` convention and
 `PRAGMA foreign_keys=ON` already set at `runtime/db.ts:59`.
 
-**Keep the schema additive; do not bump `SCHEMA_VERSION`.** `SCHEMA_VERSION` is a hard gate:
-a build refuses to open any database whose `user_version` is *newer* than the build understands
-(`SchemaTooNewError`, `runtime/db.ts:61`). Bumping it would mean that once a user upgrades, an
-older binary can no longer open their data at all — so a "roll back to the previous build"
-recovery path becomes impossible. Because every change here is a pure addition (`ADD COLUMN` with
-defaults, new `CREATE TABLE IF NOT EXISTS`), an older binary that simply ignores the new columns
-and tables still operates correctly on the rows it knows. So we leave `SCHEMA_VERSION` at its
-current value (`runtime/db.ts:33`) and gate the projection on a `migrations`-table key instead
-(§10). The trade-off to document plainly: an older build keeps *working*, but it will not
-populate or honor the new tables, and any group chat created on the new build is invisible to it.
+**Additive columns do not guarantee safe downgrade.** `SCHEMA_VERSION` is a hard gate:
+a build refuses to open any database whose `user_version` is newer than it understands.
+The integrated release uses schema 5 because an older interval-only scheduler would ignore
+cron metadata and run those tasks at the wrong cadence. The coordinator keeps a restricted
+pre-upgrade database backup. Conversation tables remain additive, but they do not override
+this release-wide compatibility gate. Projection-specific bookkeeping uses a `migrations`
+key (§10); it must not lower `user_version` to permit an unsafe binary downgrade.
 
 **`messages` needs a `conversations` row to point at.** The `FOREIGN KEY` to `conversations(id)`
 is only satisfiable if a matching row exists — but today `createRun` mints a fresh
@@ -620,8 +619,7 @@ replace, that path:
    `messages.id` (same guard style as the existing conversation import `INSERT OR IGNORE` at
    `runtime/service.ts:653`). Because the synthesized id folds in `conversation_id`, it is unique
    across conversations, so projecting twice is safe and cannot collide with another thread.
-3. **Rollback is a forward step, never a version downgrade.** Because the schema is additive and
-   `SCHEMA_VERSION` is untouched (§9.1), rolling back the *projection* does not require an older
+3. **Rollback is a forward step, never a version downgrade.** Rolling back the *projection* does not require an older
    binary or a lower `user_version`. The raw import stays untouched in `conversations.legacy_json`
    and `browser-v1-backup.json` (`runtime/service.ts:655`). "Undo" is a forward operation the
    current build runs, but it must delete **only** the rows this projection wrote. `messages` and

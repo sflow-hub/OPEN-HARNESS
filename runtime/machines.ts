@@ -1,10 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes, timingSafeEqual } from 'node:crypto';
 import { hostname, platform, arch } from 'node:os';
-import { spawnSync } from 'node:child_process';
-import type { AgentProfile, MachineInfo } from '../lib/agent-profile';
+import { isSandboxedComputer, UNSANDBOXED_COMPUTER_MESSAGE, type AgentProfile, type MachineInfo } from '../lib/agent-profile';
+import { assertSandboxedComputer } from './computer-validation';
 import { dockerStatus } from './hermes';
 import { addColumn } from './db';
+import { hostFolderExports } from './host-folders';
 
 type MachineRow = { id: string; name: string; platform: string; arch: string; status: string; last_seen_at: string | null; local: number; reserved_agent_id: string | null; capabilities_json: string; credential_hash: string | null; revoked_at: string | null; encryption_public_key: string | null };
 type CommandRow = { id: string; machine_id: string; agent_id: string | null; kind: string; payload_json: string; state: string; created_at: string; leased_at: string | null; finished_at: string | null; result_json: string | null };
@@ -18,11 +19,20 @@ export const COMPUTER_REVOKED = 'Computer was revoked.';
 // An RSA JWK from a runner. Stored only when it parses, so a malformed value cannot make
 // every later dispatch throw somewhere further away.
 function publicKey(value: unknown) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  try { const jwk = JSON.parse(value); return jwk && typeof jwk === 'object' && (jwk as { kty?: string }).kty === 'RSA' ? value : null; } catch { return null; }
+  if (value === undefined || value === '') return null;
+  try {
+    if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > 16_000) throw new Error();
+    const jwk = JSON.parse(value);
+    if (!jwk || typeof jwk !== 'object' || Array.isArray(jwk) || jwk.kty !== 'RSA' || ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth'].some(name => name in jwk) || (jwk.alg !== undefined && jwk.alg !== 'RSA-OAEP-256')) throw new Error();
+    if (jwk.use !== undefined && jwk.use !== 'enc' || jwk.key_ops !== undefined && (!Array.isArray(jwk.key_ops) || !jwk.key_ops.includes('encrypt') || jwk.key_ops.some((operation: unknown) => operation !== 'encrypt' && operation !== 'wrapKey'))) throw new Error();
+    const key = createPublicKey({ key: jwk, format: 'jwk' });
+    if ((key.asymmetricKeyDetails?.modulusLength || 0) < 2048) throw new Error();
+    return value;
+  } catch { throw new MachineError('The runner supplied an invalid encryption key.'); }
 }
 
 export class Machines {
+  onCommand?: (machineId: string) => void;
   constructor(readonly db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS machines (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
@@ -58,8 +68,7 @@ export class Machines {
     db.prepare("UPDATE agent_transfers SET state='failed',detail='The coordinator restarted during transfer. The source assignment and data were preserved.',updated_at=? WHERE state IN ('queued','exporting','importing','verifying')").run(now());
     const stamp = now();
     const mock = process.env.OPEN_HARNESS_MOCK === '1', container = mock || dockerStatus().available;
-    const direct = mock || ([process.env.HERMES_PYTHON, process.platform === 'win32' ? 'python' : 'python3', 'python'].filter(Boolean) as string[]).some(executable => spawnSync(executable, ['-c', 'import hermes_cli, open_harness_policy'], { stdio: 'ignore', timeout: 8_000 }).status === 0);
-    const capabilities = { container, direct, desktop: mock || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY || process.platform === 'darwin' || process.platform === 'win32'), virtualDesktop: process.platform === 'linux' && container, detail: container || direct ? 'Managed by this Open Harness installation.' : 'Finish computer setup from Workspace settings.' };
+    const capabilities = { container, direct: false, desktop: false, virtualDesktop: process.platform === 'linux' && container, detail: container ? 'Private agent workspaces are ready. Desktop control uses an isolated agent desktop.' : 'Finish Docker setup from Workspace settings.' };
     db.prepare(`INSERT INTO machines(id,name,platform,arch,status,last_seen_at,local,reserved_agent_id,capabilities_json,credential_hash,revoked_at,created_at,updated_at)
       VALUES('local',?,?,?,?,?,1,NULL,?,NULL,NULL,?,?)
       ON CONFLICT(id) DO UPDATE SET name=excluded.name,platform=excluded.platform,arch=excluded.arch,status='online',last_seen_at=excluded.last_seen_at,capabilities_json=excluded.capabilities_json,updated_at=excluded.updated_at`)
@@ -78,7 +87,7 @@ export class Machines {
   private info(row: MachineRow): MachineInfo {
     const fresh = row.local || (row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) < 45_000);
     const status = row.revoked_at ? 'revoked' : fresh ? 'online' : row.status === 'pairing' ? 'pairing' : 'offline';
-    return { id: row.id, name: row.name, platform: ['linux','darwin','win32'].includes(row.platform) ? row.platform as MachineInfo['platform'] : 'unknown', arch: row.arch, status, lastSeenAt: row.last_seen_at, local: Boolean(row.local), reservedAgentId: row.reserved_agent_id, assignedAgents: this.assigned(row.id), capabilities: JSON.parse(row.capabilities_json) };
+    return { id: row.id, name: row.name, platform: ['linux','darwin','win32'].includes(row.platform) ? row.platform as MachineInfo['platform'] : 'unknown', arch: row.arch, status, lastSeenAt: row.last_seen_at, local: Boolean(row.local), reservedAgentId: row.reserved_agent_id, assignedAgents: this.assigned(row.id), capabilities: { ...JSON.parse(row.capabilities_json), direct: false, desktop: false }, ...(row.local ? { folderExports: hostFolderExports() } : {}) };
   }
   get(id: string) { const row = this.row(id); if (!row) throw new MachineError('Computer not found.', 404); return this.info(row); }
   list() { return (this.db.prepare('SELECT * FROM machines WHERE revoked_at IS NULL ORDER BY local DESC,name').all() as MachineRow[]).map(row => this.info(row)); }
@@ -101,7 +110,7 @@ export class Machines {
     const pairing = this.db.prepare('SELECT * FROM machine_pairings WHERE code_hash=?').get(hash(code)) as { id: string; name: string; platform: string; expires_at: string; used_at: string | null } | undefined;
     if (!pairing || pairing.used_at || Date.parse(pairing.expires_at) <= Date.now()) throw new MachineError('This pairing code is invalid, expired, or already used.', 410);
     const id = `machine-${crypto.randomUUID()}`, token = Buffer.from(randomBytes(32)).toString('base64url'), stamp = now();
-    const capabilities = input.capabilities && typeof input.capabilities === 'object' ? input.capabilities : { container: true, direct: false, desktop: false, virtualDesktop: pairing.platform === 'linux' };
+    const capabilities = input.capabilities && typeof input.capabilities === 'object' ? input.capabilities : { container: false, direct: false, desktop: false, virtualDesktop: false };
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('UPDATE machine_pairings SET used_at=? WHERE id=? AND used_at IS NULL').run(stamp, pairing.id);
@@ -157,34 +166,57 @@ export class Machines {
   test(machineId: string, profile?: AgentProfile) {
     const machine = this.get(machineId), issues: string[] = [];
     if (machine.status !== 'online') issues.push('Runner is offline.');
-    if (profile?.computer.access === 'private' && !machine.capabilities.container) issues.push('Container execution is unavailable.');
-    if (profile?.computer.access === 'direct' && !machine.capabilities.direct) issues.push(`Direct execution is unavailable. ${machine.capabilities.detail || 'Install Hermes and the Open Harness policy extension on the runner.'}`);
-    if (profile?.computer.desktop === 'existing' && !machine.capabilities.desktop) issues.push(machine.platform === 'darwin' ? 'Grant Accessibility and Screen Recording to the runner.' : machine.platform === 'win32' ? 'Sign in to an interactive Windows session and start the runner there.' : 'Start a graphical session with DISPLAY or Wayland and enable AT-SPI.');
+    if (profile && profile.computer.access !== 'direct' && !machine.capabilities.container) issues.push('Container execution is unavailable.');
+    if (profile && !isSandboxedComputer(profile.computer)) issues.push(UNSANDBOXED_COMPUTER_MESSAGE);
     if (profile?.computer.desktop === 'virtual' && !machine.capabilities.virtualDesktop) issues.push('Private virtual desktops are available on Linux runners only.');
     return { ok: !issues.length, message: issues.length ? issues.join(' ') : `${machine.name} is ready for this agent.`, machine };
   }
   // Callers validate the machine and then await (secret sealing), so a revoke can land in
   // between. Guarding inside the insert keeps a revoked machine from ever gaining a command
   // nobody will lease or fail.
-  enqueue(machineId: string, agentId: string | null, kind: string, payload: unknown) { const command = { id: crypto.randomUUID(), machineId, agentId, kind, state: 'queued', createdAt: now() }; const inserted = this.db.prepare('INSERT INTO runner_commands SELECT ?,?,?,?,?,?,?,NULL,NULL,NULL FROM machines WHERE id=? AND revoked_at IS NULL').run(command.id, machineId, agentId, kind, JSON.stringify(payload), command.state, command.createdAt, machineId); if (!inserted.changes) throw new MachineError(COMPUTER_REVOKED, 409); return command; }
+  enqueue(machineId: string, agentId: string | null, kind: string, payload: unknown) { this.checkSandbox(payload); const command = { id: crypto.randomUUID(), machineId, agentId, kind, state: 'queued', createdAt: now() }; const inserted = this.db.prepare('INSERT INTO runner_commands SELECT ?,?,?,?,?,?,?,NULL,NULL,NULL FROM machines WHERE id=? AND revoked_at IS NULL').run(command.id, machineId, agentId, kind, JSON.stringify(payload), command.state, command.createdAt, machineId); if (!inserted.changes) throw new MachineError(COMPUTER_REVOKED, 409); this.onCommand?.(machineId); return command; }
   command(id: string) { const row = this.db.prepare('SELECT * FROM runner_commands WHERE id=?').get(id) as CommandRow | undefined; if (!row) return null; let runId = ''; try { runId = String((JSON.parse(row.payload_json) as { runId?: unknown })?.runId || ''); } catch { runId = ''; } return { id: row.id, machineId: row.machine_id, agentId: row.agent_id, kind: row.kind, state: row.state, runId, result: row.result_json ? JSON.parse(row.result_json) : null }; }
   // Ownership of the command is not enough: without pinning the run as well, any paired
   // runner could post approval or clarification events against an unrelated agent's run
   // and park it in waiting_approval indefinitely. A command carries exactly one run.
   receiveEvent(machineId: string, commandId: string, eventId: string, runId: string) { const command = this.command(commandId); if (!command || command.machineId !== machineId) throw new MachineError('Runner command not found.', 404); if (command.runId !== runId) throw new MachineError('This event does not belong to the run its command was issued for.', 403); const changed = this.db.prepare('INSERT OR IGNORE INTO runner_event_receipts VALUES(?,?,?)').run(commandId, eventId, now()); return Boolean(changed.changes); }
+  private checkSandbox(payload: unknown) {
+    const value = payload as { snapshot?: AgentProfile; profile?: AgentProfile } | null;
+    assertSandboxedComputer(value?.snapshot?.computer); assertSandboxedComputer(value?.profile?.computer);
+  }
   // Store's constructor marks runs that were active at shutdown as interrupted. Their queued
   // commands would otherwise still be leased later and start work the coordinator no longer
   // tracks or can stop. Stop commands are kept: a runner may still be executing the run.
+  // Transfer steps whose transfer the constructor already failed are retired the same way, so
+  // a late export or import cannot run after the transfer was reported failed.
   failOrphanedQueued(isActive: (runId: string) => boolean) {
-    const rows = this.db.prepare("SELECT id, machine_id, kind FROM runner_commands WHERE state='queued'").all() as Array<{ id: string; machine_id: string; kind: string }>;
+    const rows = this.db.prepare("SELECT id, machine_id, kind, payload_json FROM runner_commands WHERE state='queued'").all() as Array<{ id: string; machine_id: string; kind: string; payload_json: string }>;
     let failed = 0;
     for (const row of rows) {
       const runId = row.kind === 'stop' ? '' : this.command(row.id)?.runId;
-      if (runId && !isActive(runId)) { this.finish(row.machine_id, row.id, { error: 'The coordinator restarted before a runner accepted this command, and its run was interrupted.', interrupted: true }, true); failed++; }
+      let transferId = '';
+      if (row.kind === 'export-agent' || row.kind === 'import-agent') { try { transferId = String((JSON.parse(row.payload_json) as { transferId?: unknown })?.transferId || ''); } catch { transferId = ''; } }
+      const transferGone = transferId && !this.db.prepare("SELECT 1 FROM agent_transfers WHERE id=? AND state IN ('queued','exporting','importing','verifying')").get(transferId);
+      if (transferGone) { this.finish(row.machine_id, row.id, { error: 'The coordinator restarted before a runner accepted this transfer step, and the transfer was failed.', interrupted: true }, true); failed++; }
+      else if (runId && !isActive(runId)) { this.finish(row.machine_id, row.id, { error: 'The coordinator restarted before a runner accepted this command, and its run was interrupted.', interrupted: true }, true); failed++; }
     }
     return failed;
   }
-  poll(machineId: string) { const rows = this.db.prepare("SELECT * FROM runner_commands WHERE machine_id=? AND state='queued' ORDER BY created_at LIMIT 10").all(machineId) as CommandRow[]; const leased = now(); for (const row of rows) this.db.prepare("UPDATE runner_commands SET state='leased',leased_at=? WHERE id=? AND state='queued'").run(leased, row.id); return rows.map(row => ({ id: row.id, agentId: row.agent_id, kind: row.kind, payload: JSON.parse(row.payload_json), createdAt: row.created_at })); }
+  poll(machineId: string) {
+    const rows = this.db.prepare("SELECT * FROM runner_commands WHERE machine_id=? AND state='queued' ORDER BY created_at LIMIT 10").all(machineId) as CommandRow[];
+    const leased = now(), commands = [];
+    for (const row of rows) {
+      // A sealed transfer can fill the bounded response; deliver it without other durable commands.
+      if(row.kind==='import-agent'&&commands.length)break;
+      const payload = JSON.parse(row.payload_json);
+      try { this.checkSandbox(payload); }
+      catch (error) { this.finish(machineId, row.id, { error: error instanceof Error ? error.message : UNSANDBOXED_COMPUTER_MESSAGE }, true); continue; }
+      this.db.prepare("UPDATE runner_commands SET state='leased',leased_at=? WHERE id=? AND state='queued'").run(leased, row.id);
+      commands.push({ id: row.id, agentId: row.agent_id, kind: row.kind, payload, createdAt: row.created_at });
+      if(row.kind==='import-agent')break;
+    }
+    return commands;
+  }
   finish(machineId: string, commandId: string, result: unknown, failed = false) { const existing = this.command(commandId); if (!existing || existing.machineId !== machineId) throw new MachineError('Runner command not found.', 404); if (['completed','failed'].includes(existing.state)) return { ok: true, duplicate: true }; this.db.prepare("UPDATE runner_commands SET state=?,finished_at=?,result_json=?,payload_json=? WHERE id=? AND machine_id=? AND state IN ('queued','leased')").run(failed ? 'failed' : 'completed', now(), JSON.stringify(result), this.spentPayload(commandId), commandId, machineId); return { ok: true }; }
   // A finished command keeps only what a later lookup needs. Nothing rereads the credential
   // material it carried, and a queue table is a poor place to leave any copy of it.
@@ -192,12 +224,12 @@ export class Machines {
     const row = this.db.prepare('SELECT payload_json FROM runner_commands WHERE id=?').get(commandId) as { payload_json: string } | undefined;
     try {
       const payload = JSON.parse(row?.payload_json || '{}') as Record<string, unknown>;
-      delete payload.secrets; delete payload.encryptedSecrets; delete payload.bundle; delete payload.encrypted; delete payload.input;
+      delete payload.secrets; delete payload.encryptedSecrets; delete payload.bundle; delete payload.sealedTransfer; delete payload.encrypted; delete payload.input;
       return JSON.stringify(payload);
     } catch { return '{}'; }
   }
   encryptionKey(machineId: string) { return this.row(machineId)?.encryption_public_key || ''; }
-  transfer(agentId: string, source: string, destination: string, pendingProfile?: AgentProfile) { if (this.transferring(agentId)) throw new MachineError('This agent is already transferring. Wait for it to finish before changing computers again.', 409); if (source === destination) throw new MachineError('This agent is already on that computer.', 409); this.canAssign(destination, agentId); const id = crypto.randomUUID(), stamp = now(); this.db.prepare('INSERT INTO agent_transfers(id,agent_id,source_machine_id,destination_machine_id,state,detail,created_at,updated_at,pending_profile_json) VALUES(?,?,?,?,?,?,?,?,?)').run(id, agentId, source, destination, 'queued', 'Waiting for active work to finish.', stamp, stamp, pendingProfile ? JSON.stringify(pendingProfile) : null); return { id, agentId, sourceMachineId: source, destinationMachineId: destination, state: 'queued', detail: 'Waiting for active work to finish.', pendingProfile }; }
+  transfer(agentId: string, source: string, destination: string, pendingProfile?: AgentProfile) { assertSandboxedComputer(pendingProfile?.computer); if (this.transferring(agentId)) throw new MachineError('This agent is already transferring. Wait for it to finish before changing computers again.', 409); if (source === destination) throw new MachineError('This agent is already on that computer.', 409); this.canAssign(destination, agentId); const id = crypto.randomUUID(), stamp = now(); this.db.prepare('INSERT INTO agent_transfers(id,agent_id,source_machine_id,destination_machine_id,state,detail,created_at,updated_at,pending_profile_json) VALUES(?,?,?,?,?,?,?,?,?)').run(id, agentId, source, destination, 'queued', 'Waiting for active work to finish.', stamp, stamp, pendingProfile ? JSON.stringify(pendingProfile) : null); return { id, agentId, sourceMachineId: source, destinationMachineId: destination, state: 'queued', detail: 'Waiting for active work to finish.', pendingProfile }; }
   transferring(agentId: string) { return Boolean(this.db.prepare("SELECT 1 FROM agent_transfers WHERE agent_id=? AND state IN ('queued','exporting','importing','verifying') LIMIT 1").get(agentId)); }
   transferStatus(agentId: string) { const row = this.db.prepare('SELECT state,detail FROM agent_transfers WHERE agent_id=? ORDER BY created_at DESC LIMIT 1').get(agentId) as { state: string; detail: string } | undefined; return row || null; }
   setTransfer(id: string, state: string, detail: string) { this.db.prepare('UPDATE agent_transfers SET state=?,detail=?,updated_at=? WHERE id=?').run(state, detail, now(), id); }

@@ -124,7 +124,7 @@ export default function GroupChatRoom({ client, chatId, agents, onBack, onNotice
           <textarea value={draft} readOnly={sending} aria-busy={sending} onChange={event => { setDraft(event.target.value); keyRef.current = ""; }} placeholder="Message the group… use @name to ask an agent" aria-label="Message the group" maxLength={20000} rows={3}
             onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} />
           {suggestions.length > 0 && !sending && <div className="collaborator-picker" role="listbox" aria-label="Mention an agent">
-            {suggestions.map(member => <button type="button" role="option" aria-selected="false" key={member.id} onClick={() => setDraft(current => current.replace(/@[a-zA-Z0-9_-]*$/, `@${mentionHandle(member)} `))}>@{member.name}</button>)}
+            {suggestions.map(member => <button type="button" role="option" aria-selected="false" key={member.id} onClick={() => { keyRef.current = ""; setDraft(current => current.replace(/@[a-zA-Z0-9_-]*$/, `@${mentionHandle(member)} `)); }}>@{member.name}</button>)}
           </div>}
           <div className="composer-bottom">
             <span className="muted small">{chat.auto_turns_enabled ? "" : "Agents are stopped in this chat."}</span>

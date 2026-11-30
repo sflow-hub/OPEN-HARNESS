@@ -1,5 +1,7 @@
 # Per-agent network policy, per-team shared folders, and sandbox self-test
 
+This document preserves the earlier design and branch implementation notes. Current integration retains disabled native Direct Computer Access and Existing desktop modes; network policy is metadata only. Source code and `runtime/VERIFICATION.md` determine implemented behavior and completed acceptance. Historical line numbers and future proposals below are not current release claims.
+
 Status: design proposal (no code in this change). Targets `0.4.0-beta.x`.
 Scope: a per-agent network policy (`none` | `allowlist` | `open`) and how it maps to Docker and
 to paired native runners; coordinator-only egress for `none` that is *enforced*, not just

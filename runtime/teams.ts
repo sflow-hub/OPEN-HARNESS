@@ -1,5 +1,4 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirInside, statInside, SafeFsError } from './safe-fs';
 import type { DatabaseSync } from "node:sqlite";
 import { normalizeTeamInput, type Team, type TeamInput } from "../lib/team";
 
@@ -11,9 +10,12 @@ export function safeTeamIds(teamIds: string[]) {
 }
 
 export function ensureTeamFolders(stateRoot: string, teamIds: string[]) {
-  const ids = safeTeamIds(teamIds), root = join(stateRoot, "teams");
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  for (const id of ids) mkdirSync(join(root, id, "shared"), { recursive: true });
+  const ids = safeTeamIds(teamIds);
+  for (const path of ['teams', ...ids.flatMap(id => [`teams/${id}`, `teams/${id}/shared`])]) {
+    const info = statInside(stateRoot, path);
+    if (info === null) mkdirInside(stateRoot, path);
+    else if (!info.isDirectory || info.isSymbolicLink) throw new SafeFsError('symlink', 'Team folders must be real directories inside this workspace.');
+  }
 }
 
 type Row = Record<string, unknown>;

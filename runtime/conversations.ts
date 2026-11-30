@@ -56,7 +56,9 @@ export class Conversations {
       }
       const exists = members.some(m => m.participant_kind === member.kind && m.participant_id === member.id);
       if (member.kind === 'agent' && !exists && (conversation.kind === 'direct' || members.filter(m => m.participant_kind === 'agent').length >= 8)) throw new ConversationError('The conversation has reached its agent member limit.');
-      this.writeMember(id, member); this.touch(id); return this.members(id).find(m => m.participant_kind === member.kind && m.participant_id === member.id)!;
+      this.writeMember(id, member);
+      if (member.kind === 'agent' && member.role === 'observer') this.dropDeliveries(id, member.id);
+      this.touch(id); return this.members(id).find(m => m.participant_kind === member.kind && m.participant_id === member.id)!;
     });
   }
   removeMember(id: string, agentId: string) {
@@ -66,10 +68,11 @@ export class Conversations {
       if (members.filter(m => m.participant_kind === 'agent').length === 1) throw new ConversationError('Keep at least one agent in the conversation.');
       const stamp = new Date().toISOString();
       this.db.prepare("UPDATE conversation_members SET removed_at=? WHERE conversation_id=? AND participant_kind='agent' AND participant_id=?").run(stamp, id, agentId);
-      this.db.prepare("UPDATE message_deliveries SET state='dropped',updated_at=? WHERE recipient_kind='agent' AND recipient_id=? AND state='pending' AND message_id IN (SELECT id FROM messages WHERE conversation_id=?)").run(stamp, agentId, id);
+      this.dropDeliveries(id, agentId);
       this.touch(id); return this.db.prepare("SELECT * FROM conversation_members WHERE conversation_id=? AND participant_kind='agent' AND participant_id=?").get(id, agentId) as MemberRow;
     });
   }
+  private dropDeliveries(id: string, agentId: string) { this.db.prepare("UPDATE message_deliveries SET state='dropped',updated_at=? WHERE recipient_kind='agent' AND recipient_id=? AND state IN ('pending','delivered') AND message_id IN (SELECT id FROM messages WHERE conversation_id=?)").run(new Date().toISOString(), agentId, id); }
   private touch(id: string) { this.db.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(new Date().toISOString(), id); }
   postMessage(input: { conversationId: string; sender: { kind: 'user' | 'agent'; id: string }; body: string; mentions?: string[]; idempotencyKey?: string; inReplyTo?: string; originRunId?: string }) { return this.postMessageWithStatus(input).message; }
   postMessageWithStatus(input: Parameters<Conversations['postMessage']>[0]) {
@@ -80,9 +83,13 @@ export class Conversations {
       this.row(input.conversationId); const members = this.members(input.conversationId);
       const sender = members.find(m => m.participant_kind === input.sender?.kind && m.participant_id === input.sender.id);
       if (!sender) throw new ConversationError('Sender is not a current member.', 403);
+      if (sender.role === 'observer') throw new ConversationError('Observers can read this conversation but cannot post messages.', 403);
       if (input.idempotencyKey !== undefined) {
         const existing = this.db.prepare('SELECT * FROM messages WHERE conversation_id=? AND sender_kind=? AND sender_id=? AND idempotency_key=?').get(input.conversationId, input.sender.kind, input.sender.id, input.idempotencyKey) as MessageRow | undefined;
-        if (existing) return { message: existing, created: false };
+        if (existing) {
+          if (existing.body !== input.body || existing.in_reply_to !== (input.inReplyTo ?? null) || existing.origin_run_id !== (input.originRunId ?? null)) throw new ConversationError('That retry identifier belongs to another message. Your draft has not been sent.', 409);
+          return { message: existing, created: false };
+        }
       }
       if (input.inReplyTo && !this.db.prepare('SELECT 1 FROM messages WHERE id=? AND conversation_id=?').get(input.inReplyTo, input.conversationId)) throw new ConversationError('Reply message not found.', 404);
       const tokens = [...(input.mentions || []), ...Array.from(input.body.matchAll(/@([a-zA-Z0-9_-]+)/g), match => match[1])].map(token => token.replace(/^@/, '').toLowerCase());

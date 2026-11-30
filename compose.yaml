@@ -1,30 +1,31 @@
 name: open-harness
 services:
   docker:
-    image: docker:28-dind
+    image: ${OPEN_HARNESS_ENGINE_IMAGE:-docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0}
     privileged: true
     environment:
       DOCKER_TLS_CERTDIR: ""
-      DOCKER_HOST: unix:///run/harness-docker/docker.sock
-    # Unix socket only, on a volume shared with the coordinator. A TCP listener on 0.0.0.0
-    # would also bind the engine's own bridge gateway, which agent containers reach as
-    # host.docker.internal, handing every agent the unauthenticated Docker API. The command
-    # starts with dockerd on purpose: given only flags, the docker:dind entrypoint prepends
-    # its defaults, which include --host=tcp://0.0.0.0:2375 when TLS is off.
-    # --group=1000 lets the coordinator, which runs as uid/gid 1000, use the socket.
-    command: ["dockerd", "--host=unix:///run/harness-docker/docker.sock", "--group=1000"]
+      DOCKER_HOST: unix:///run/open-harness-docker/docker.sock
+    entrypoint: ["/bin/sh", "/usr/local/bin/open-harness-dind.sh"]
+    # Supplying dockerd explicitly prevents the upstream entrypoint adding TCP.
+    command: ["dockerd", "--host=unix:///run/open-harness-docker/docker.sock", "--group=1000"]
+    networks: [runtime]
     volumes:
       - harness-docker:/var/lib/docker
-      - harness-docker-socket:/run/harness-docker
       - harness-data:/data
+      - harness-control:/run/open-harness-docker
+      - ./runtime/dind-entrypoint.sh:/usr/local/bin/open-harness-dind.sh:ro
     healthcheck:
       test: ["CMD", "docker", "info"]
       interval: 3s
       timeout: 5s
       retries: 30
     restart: unless-stopped
+    stop_grace_period: 30s
 
   open-harness:
+    init: true
+    image: ${OPEN_HARNESS_COORDINATOR_IMAGE:-open-harness-coordinator:local}
     build:
       context: .
       dockerfile: Dockerfile.coordinator
@@ -32,15 +33,17 @@ services:
       docker:
         condition: service_healthy
     environment:
-      DOCKER_HOST: unix:///run/harness-docker/docker.sock
+      DOCKER_HOST: unix:///run/open-harness-docker/docker.sock
       OPEN_HARNESS_STATE_DIR: /data
       OPEN_HARNESS_PUBLIC_URL: ${OPEN_HARNESS_PUBLIC_URL:-http://localhost:3000/api/local}
       OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD: ${OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD:-0}
-      # The dashboard closes token bootstrap when published beyond loopback (route.ts).
-      OPEN_HARNESS_LISTEN_ADDRESS: ${OPEN_HARNESS_LISTEN_ADDRESS:-127.0.0.1}
+      OPEN_HARNESS_REQUIRE_BROWSER_PAIRING: "1"
+      OPEN_HARNESS_DEPLOYMENT: compose
+      OPEN_HARNESS_HERMES_IMAGE: ${OPEN_HARNESS_HERMES_IMAGE:-open-harness-hermes:2026.9.11}
+      OPEN_HARNESS_HERMES_PULL: ${OPEN_HARNESS_HERMES_PULL:-0}
     volumes:
       - harness-data:/data
-      - harness-docker-socket:/run/harness-docker
+      - harness-control:/run/open-harness-docker
     ports:
       - "${OPEN_HARNESS_LISTEN_ADDRESS:-127.0.0.1}:3000:3000"
     cap_drop:
@@ -48,15 +51,22 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      # Same pass/fail semantics as curl -fsS (no redirects; HTTP >= 400 or transport error fails).
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health',{redirect:'manual'}).then(async r=>{const b=await r.text();if(r.status>=400)throw new Error('HTTP '+r.status);process.stdout.write(b)}).then(()=>process.exit(0),e=>{console.error(e.message);process.exit(1)})"]
       interval: 5s
       timeout: 5s
       retries: 20
       start_period: 15s
-    stop_grace_period: 25s
+    stop_grace_period: 30s
     restart: unless-stopped
 
 volumes:
   harness-data:
   harness-docker:
-  harness-docker-socket:
+  harness-control:
+
+# The untrusted nested agents must not reach the dashboard bootstrap endpoint.
+# The coordinator uses the socket volume, so it needs no runtime-network access.
+networks:
+  runtime:
+  default:

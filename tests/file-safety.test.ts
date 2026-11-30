@@ -50,7 +50,7 @@ async function start(hooked = false): Promise<Service> {
       const counts = new Map();
       for (const phase of ['beforeTerminalOp', 'betweenReaddirAndLstat']) {
         fs.__setSafeFsHook(phase, ({ name }) => {
-          if (!name?.startsWith('race-')) return;
+          if (!/^race-(read|write|create|delete|list)\\.txt$/.test(name || '')) return;
           const id = name.replace('.txt', '');
           if ((phase === 'betweenReaddirAndLstat') !== (id === 'race-list')) return;
           const count = (counts.get(name) || 0) + 1; counts.set(name, count);
@@ -87,7 +87,17 @@ async function start(hooked = false): Promise<Service> {
     rmSync(state, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); throw error;
   }
 }
+const createdAgents = new Map<string, Promise<void>>();
 async function send(path: string, init: RequestInit = {}, service = main) {
+  const url = new URL(path, service.base), agent = url.searchParams.get('agentId') || url.pathname.match(/^\/v1\/agents\/([^/]+)\/context/)?.[1];
+  if (agent) {
+    const key = `${service.base}:${agent}`;
+    if (!createdAgents.has(key)) createdAgents.set(key, (async () => {
+      const response = await fetch(`${service.base}/v1/agents`, { method: 'POST', headers: { Authorization: `Bearer ${service.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: agent, name: agent.slice(0, 30) }), signal: AbortSignal.timeout(10_000) });
+      assert.ok([201, 409].includes(response.status), `Creating fixture agent ${agent}: ${response.status}`);
+    })());
+    await createdAgents.get(key);
+  }
   const response = await fetch(`${service.base}${path}`, { ...init, signal: AbortSignal.timeout(10_000), headers: { Authorization: `Bearer ${service.token}`, "Content-Type": "application/json", ...init.headers } });
   let body: any = null; try { body = await response.json(); } catch {}
   return { status: response.status, body };
@@ -106,7 +116,7 @@ test.after(async () => {
   }
 });
 
-fdTest("private workspace files refuse to follow a planted symlink", async () => {
+test("private workspace files refuse to follow a planted symlink", async () => {
   const id = "sym-private", secret = outside("private-secret.txt", "TOP SECRET PRIVATE");
   const dir = join(stateDir, "agents", id, "private"); mkdirSync(dir, { recursive: true });
   symlinkSync(secret, join(dir, "link.txt"));
@@ -121,11 +131,11 @@ fdTest("private workspace files refuse to follow a planted symlink", async () =>
   assert.equal((await send(`/v1/files?${q}&name=note.txt`)).body.content, "hello");
 });
 
-fdTest("a private dir that is itself a symlink is refused, never followed or created through", async () => {
+test("a private dir that is itself a symlink is refused, never followed or created through", async () => {
   const id = "sym-private-base", home = join(outsideDir, "outside-home"); mkdirSync(home, { recursive: true });
   const loot = join(home, "loot.txt"); writeFileSync(loot, "OUTSIDE HOME");
   // Replace the whole `private` base dir with a link to an outside directory, before it exists.
-  symlinkSync(home, join(agentDir(id), "private"));
+  symlinkSync(home, join(agentDir(id), "private"), process.platform === "win32" ? "junction" : "dir");
   const q = `scope=private&agentId=${id}`;
   assert.equal((await send(`/v1/files?${q}`)).status, 400);                                                   // listing
   assert.equal((await send(`/v1/files?${q}&name=loot.txt`)).status, 400);                                     // read
@@ -135,7 +145,7 @@ fdTest("a private dir that is itself a symlink is refused, never followed or cre
   assert.deepEqual(readdirSync(home).sort(), ["loot.txt"]);                                                   // nothing created outside
 });
 
-fdTest("shared workspace files refuse to follow a planted symlink", async () => {
+test("shared workspace files refuse to follow a planted symlink", async () => {
   const secret = outside("shared-secret.txt", "TOP SECRET SHARED");
   const dir = join(stateDir, "shared"); mkdirSync(dir, { recursive: true });
   symlinkSync(secret, join(dir, "shared-link.txt"));
@@ -151,12 +161,12 @@ fdTest("shared workspace files refuse to follow a planted symlink", async () => 
   assert.equal((await send(`/v1/files?${q}&name=shared-note.txt`)).body.content, "hi there");
 });
 
-fdTest("a shared dir that is itself a symlink is refused", async () => {
+test("a shared dir that is itself a symlink is refused", async () => {
   const home = join(outsideDir, "outside-shared"); mkdirSync(home, { recursive: true });
   const loot = join(home, "shared-loot.txt"); writeFileSync(loot, "OUTSIDE SHARED");
   const dir = join(stateDir, "shared");
   // The coordinator created `shared` at startup; swap it for a link to an outside directory.
-  rmSync(dir, { recursive: true, force: true }); symlinkSync(home, dir);
+  rmSync(dir, { recursive: true, force: true }); symlinkSync(home, dir, process.platform === "win32" ? "junction" : "dir");
   const q = "scope=shared";
   assert.equal((await send(`/v1/files?${q}`)).status, 400);
   assert.equal((await send(`/v1/files?${q}&name=shared-loot.txt`)).status, 400);
@@ -167,11 +177,11 @@ fdTest("a shared dir that is itself a symlink is refused", async () => {
   unlinkSync(dir); mkdirSync(dir, { recursive: true });
 });
 
-fdTest("skill endpoints refuse to follow a planted symlink", async () => {
+test("skill endpoints refuse to follow a planted symlink", async () => {
   const id = "sym-skill", outsideSkill = join(outsideDir, "outside-skill"); mkdirSync(outsideSkill, { recursive: true });
   const outsideFile = join(outsideSkill, "SKILL.md"); writeFileSync(outsideFile, "OUTSIDE SKILL");
   const skillsDir = join(stateDir, "agents", id, "profile", "skills"); mkdirSync(skillsDir, { recursive: true });
-  symlinkSync(outsideSkill, join(skillsDir, "evil"));
+  symlinkSync(outsideSkill, join(skillsDir, "evil"), process.platform === "win32" ? "junction" : "dir");
   const evil = `/v1/agents/${id}/context/skills/evil`;
   const get = await send(evil); assert.equal(get.status, 400); assert.notEqual(get.body?.content, "OUTSIDE SKILL");
   assert.equal((await send(evil, { method: "PUT", body: JSON.stringify({ content: "HACKED" }) })).status, 400);
@@ -184,11 +194,11 @@ fdTest("skill endpoints refuse to follow a planted symlink", async () => {
   assert.match((await send(good)).body.content, /concise sections/);
 });
 
-fdTest("a skills dir that is itself a symlink is refused by skill and context endpoints", async () => {
+test("a skills dir that is itself a symlink is refused by skill and context endpoints", async () => {
   const id = "sym-skills-base", outsideSkills = join(outsideDir, "outside-skills"); mkdirSync(join(outsideSkills, "planted"), { recursive: true });
   writeFileSync(join(outsideSkills, "planted", "SKILL.md"), "OUTSIDE SKILLS");
   const profile = join(stateDir, "agents", id, "profile"); mkdirSync(profile, { recursive: true });
-  symlinkSync(outsideSkills, join(profile, "skills"));
+  symlinkSync(outsideSkills, join(profile, "skills"), process.platform === "win32" ? "junction" : "dir");
   const planted = `/v1/agents/${id}/context/skills/planted`;
   assert.equal((await send(planted)).status, 400);
   assert.equal((await send(planted, { method: "PUT", body: JSON.stringify({ content: "HACKED" }) })).status, 400);
@@ -197,10 +207,11 @@ fdTest("a skills dir that is itself a symlink is refused by skill and context en
   assert.equal((await send(`/v1/agents/${id}/context`)).status, 400);
 });
 
-fdTest("context endpoints refuse to follow a planted MEMORY.md symlink", async () => {
+test("context endpoints refuse to follow a planted MEMORY.md symlink", async () => {
   const id = "sym-ctx", secret = outside("ctx-secret.txt", "OUTSIDE MEMORY");
   const profile = join(stateDir, "agents", id, "profile"); mkdirSync(profile, { recursive: true });
-  symlinkSync(secret, join(profile, "MEMORY.md"));
+  mkdirSync(join(profile, "memories"));
+  symlinkSync(secret, join(profile, "memories", "MEMORY.md"));
   const get = await send(`/v1/agents/${id}/context`); assert.equal(get.status, 400); assert.notEqual(get.body?.memory, "OUTSIDE MEMORY");
   assert.equal((await send(`/v1/agents/${id}/context`, { method: "PUT", body: JSON.stringify({ memory: "HACKED" }) })).status, 400);
   assert.equal(readFileSync(secret, "utf8"), "OUTSIDE MEMORY");
@@ -210,7 +221,7 @@ fdTest("context endpoints refuse to follow a planted MEMORY.md symlink", async (
   assert.equal((await send(`/v1/agents/${fresh}/context`)).body.memory, "remember this");
 });
 
-fdTest("context GET refuses a planted USER.md symlink", async () => {
+test("context GET refuses a planted USER.md symlink", async () => {
   const id = "sym-user", secret = outside("user-secret.txt", "OUTSIDE USER");
   const profile = join(stateDir, "agents", id, "profile"); mkdirSync(profile, { recursive: true });
   symlinkSync(secret, join(profile, "USER.md"));
@@ -218,7 +229,7 @@ fdTest("context GET refuses a planted USER.md symlink", async () => {
   assert.equal(readFileSync(secret, "utf8"), "OUTSIDE USER");
 });
 
-fdTest("a dangling MEMORY.md symlink is a symlink (400), never read as empty", async () => {
+test("a dangling MEMORY.md symlink is a symlink (400), never read as empty", async () => {
   const id = "sym-dangling";
   const profile = join(stateDir, "agents", id, "profile"); mkdirSync(profile, { recursive: true });
   // Points at a path that does not exist: existsSync would say "absent" and yield "".
@@ -270,7 +281,7 @@ fdTest("HTTP operations survive hook-driven parent swaps in the service process"
     assert.ok(lstatSync(parent).isSymbolicLink());
     assert.ok(!JSON.stringify(result.body).includes("OUTSIDE RACE SECRET"));
     // GET's first terminal operation is stat; the hook fires on its second (read).
-    assert.equal(result.status, operation === "write" || operation === "create" ? 201 : operation === "list" ? 400 : 200);
+    assert.equal(result.status, operation === "write" || operation === "create" ? 201 : operation === "list" ? 400 : 200, `${operation}: ${JSON.stringify(result.body)}`);
     if (operation === "read") assert.equal(result.body.content, "inside");
     if (operation === "write" || operation === "create") assert.equal(readFileSync(join(`${parent}.moved`, name), "utf8"), "written inside");
     if (operation === "delete") assert.ok(!existsSync(join(`${parent}.moved`, name)));

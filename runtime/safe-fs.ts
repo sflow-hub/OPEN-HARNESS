@@ -3,7 +3,7 @@
 // parent rename + symlink swap (TOCTOU). On Linux we resolve each component into a held
 // directory fd and perform every operation through /proc/self/fd/<dirfd>/<name>, which is
 // openat-relative to the held inode and survives the swap. Off Linux we keep the legacy
-// pathname behaviour (lexical containment only); that mode stays exposed to the race and
+// pathname checks and no-follow leaf opens; that mode stays exposed to parent swaps and
 // callers/docs must say so. A failed Linux probe fails closed.
 //
 // Trust boundary: `anchor` (and `stagingDir`), AND every one of their ancestors, must be
@@ -15,7 +15,7 @@
 // cheap check we do enforce is that `anchor`/`stagingDir` are absolute and already normalised
 // (no '.'/'..' and no redundant separators), so a caller cannot smuggle traversal through the
 // anchor argument itself.
-import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, resolve, sep } from 'node:path';
 
@@ -28,7 +28,7 @@ export type SafeFsMode = 'fd-relative' | 'path-fallback' | 'unsupported';
 export type SafeFsEntry = { name: string; size: number; mtimeMs: number; isDirectory: boolean };
 export type SafeFsStat = { name: string; size: number; mtimeMs: number; isDirectory: boolean; isFile: boolean; isSymbolicLink: boolean };
 type ReadOpts = { encoding?: BufferEncoding; maxBytes: number };
-type WriteOpts = { encoding?: BufferEncoding; maxBytes: number; mode?: number };
+type WriteOpts = { encoding?: BufferEncoding; maxBytes: number; mode?: number; exclusive?: boolean };
 
 const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_WRONLY, O_CREAT } = constants;
 const DIR_FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW; // open a directory without following a symlinked final component
@@ -181,9 +181,9 @@ function readFd(anchor: string, rel: string, opts: ReadOpts): string | Buffer {
     } finally { closeQuietly(fd); }
   });
 }
-function writeFd(anchor: string, rel: string, bytes: Buffer, mode: number): void {
+function writeFd(anchor: string, rel: string, bytes: Buffer, mode: number, exclusive = false): void {
   withParent(anchor, rel, (parentFd, leaf) => {
-    const fd = openSync(procPath(parentFd, leaf), O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, mode); // NONBLOCK so a FIFO leaf never blocks (ENXIO without a reader); no O_TRUNC: fstat the inode first
+    const fd = openSync(procPath(parentFd, leaf), O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | (exclusive ? constants.O_EXCL : 0), mode); // NONBLOCK so a FIFO leaf never blocks (ENXIO without a reader); no O_TRUNC: fstat the inode first
     try {
       if (!fstatSync(fd).isFile()) throw new SafeFsError('not-regular', 'Not a regular file.'); // O_NONBLOCK is harmless on the regular file we then write
       ftruncateSync(fd, 0);
@@ -285,22 +285,47 @@ function renameFd(stagingDir: string, name: string, anchor: string, rel: string)
 }
 
 // ---- path-fallback core (non-Linux) ----
-// Lexical containment only: these follow symlinks exactly like the legacy code and stay
-// exposed to the parent-swap race. The sole hardening is decision 2 (refuse deleting a link).
-function containedPath(anchor: string, rel: string): string {
-  const base = resolve(anchor), target = resolve(base, components(rel).join('/') || '.');
+// Preserve static-link and special-file rejection on other hosts. Parent components are
+// still resolved by pathname, so this does not provide Linux's parent-swap protection.
+function containedPath(anchor: string, rel: string, allowLeafLink = false): string {
+  const parts = components(rel), base = resolve(anchor), target = resolve(base, parts.join('/') || '.');
   if (target !== base && !target.startsWith(base + sep)) throw new SafeFsError('invalid-path', 'Path escaped the workspace.');
+  let current = base;
+  for (const [index, part] of parts.entries()) {
+    current = resolve(current, part);
+    const st = lstatSync(current, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink() && !(allowLeafLink && index === parts.length - 1)) throw new SafeFsError('symlink', 'Refusing to follow a symbolic link.');
+    if (index < parts.length - 1 && !st.isDirectory()) throw new SafeFsError('invalid-path', 'A path component is not a directory.');
+  }
   return target;
 }
 function readFallback(anchor: string, rel: string, opts: ReadOpts): string | Buffer {
-  const target = containedPath(anchor, rel), st = statSync(target);
+  const target = containedPath(anchor, rel), st = lstatSync(target);
   if (!st.isFile()) throw new SafeFsError('not-regular', 'Not a regular file.');
-  if (st.size > opts.maxBytes) throw new SafeFsError('too-large', `File exceeds the ${opts.maxBytes}-byte limit.`);
-  const data = readFileSync(target);
-  return opts.encoding ? data.toString(opts.encoding) : data;
+  const fd = openSync(target, O_RDONLY | (O_NOFOLLOW || 0) | (O_NONBLOCK || 0));
+  try {
+    const actual = fstatSync(fd);
+    if (!actual.isFile() || actual.dev !== st.dev || actual.ino !== st.ino) throw new SafeFsError('conflict', 'The file changed while opening it.');
+    if (actual.size > opts.maxBytes) throw new SafeFsError('too-large', `File exceeds the ${opts.maxBytes}-byte limit.`);
+    const data = Buffer.allocUnsafe(actual.size); let off = 0;
+    while (off < data.length) { const n = readSync(fd, data, off, data.length - off, off); if (n <= 0) break; off += n; }
+    return opts.encoding ? data.subarray(0, off).toString(opts.encoding) : data.subarray(0, off);
+  } finally { closeQuietly(fd); }
+}
+function writeFallback(anchor: string, rel: string, bytes: Buffer, mode: number, exclusive = false): void {
+  const target = containedPath(anchor, rel), st = lstatSync(target, { throwIfNoEntry: false });
+  if (st && !st.isFile()) throw new SafeFsError('not-regular', 'Not a regular file.');
+  const fd = openSync(target, O_WRONLY | O_CREAT | (O_NOFOLLOW || 0) | (O_NONBLOCK || 0) | (exclusive ? constants.O_EXCL : 0), mode);
+  try {
+    const actual = fstatSync(fd);
+    if (!actual.isFile() || st && (actual.dev !== st.dev || actual.ino !== st.ino)) throw new SafeFsError('conflict', 'The file changed while opening it.');
+    ftruncateSync(fd, 0);
+    let off = 0; while (off < bytes.length) off += writeSync(fd, bytes, off, bytes.length - off, off);
+  } finally { closeQuietly(fd); }
 }
 function unlinkFallback(anchor: string, rel: string): void {
-  const target = containedPath(anchor, rel), st = lstatSync(target, { throwIfNoEntry: false });
+  const target = containedPath(anchor, rel, true), st = lstatSync(target, { throwIfNoEntry: false });
   if (!st) throw new SafeFsError('not-found', 'No such file.');
   if (st.isSymbolicLink()) throw new SafeFsError('symlink', 'Refusing to delete a symbolic link.');
   if (!st.isFile()) throw new SafeFsError('not-regular', 'Only regular files can be deleted here.');
@@ -318,15 +343,21 @@ function listFallback(anchor: string, rel: string, max: number): SafeFsEntry[] {
   return out;
 }
 function statFallback(anchor: string, rel: string): SafeFsStat | null {
-  const target = containedPath(anchor, rel), st = lstatSync(target, { throwIfNoEntry: false });
+  const target = containedPath(anchor, rel, true), st = lstatSync(target, { throwIfNoEntry: false });
   if (!st) return null;
   return { name: basename(target), size: st.size, mtimeMs: st.mtimeMs, isDirectory: st.isDirectory(), isFile: st.isFile(), isSymbolicLink: st.isSymbolicLink() };
 }
-// Walk and delete post-order, stopping with 'symlink' when it meets a symbolic link. There is NO
-// pre-scan: files and directories removed before that point stay removed. Being pathname-based,
-// a concurrent swap between lstat and unlink can still make it unlink a nested symlink or act on a
-// swapped parent. Accepted owner decision: the fallback keeps today's (unprotected) behaviour and
-// does not protect against the parent-swap race or FIFO hangs (fallback writes use writeFileSync).
+function scanTreeFallback(dir: string, limits: RmLimits, depth: number, count: { n: number }): void {
+  if (depth > limits.maxDepth) throw new SafeFsError('too-large', 'Directory tree is too deep to remove.');
+  for (const entry of readdirSync(dir)) {
+    if (++count.n > limits.maxEntries) throw new SafeFsError('too-large', 'Directory tree has too many entries to remove.');
+    const full = resolve(dir, entry), st = lstatSync(full);
+    if (st.isSymbolicLink()) throw new SafeFsError('symlink', 'Refusing to remove a tree that contains a symbolic link.');
+    if (st.isDirectory()) scanTreeFallback(full, limits, depth + 1, count);
+  }
+}
+// The pre-scan protects ordinary refusals from partial deletion; concurrent parent swaps
+// still require the Linux fd-relative implementation.
 function removeTreeFallback(dir: string): void {
   for (const entry of readdirSync(dir)) {
     const full = resolve(dir, entry), st = lstatSync(full);
@@ -335,11 +366,11 @@ function removeTreeFallback(dir: string): void {
   }
   rmdirSync(dir);
 }
-function rmrfFallback(anchor: string, rel: string): void {
+function rmrfFallback(anchor: string, rel: string, limits: RmLimits): void {
   const target = containedPath(anchor, rel), st = lstatSync(target, { throwIfNoEntry: false });
   if (!st) throw new SafeFsError('not-found', 'No such file or directory.');
   if (st.isSymbolicLink()) throw new SafeFsError('symlink', 'Refusing to remove a symbolic link.');
-  if (st.isDirectory()) removeTreeFallback(target); else unlinkSync(target);
+  if (st.isDirectory()) { scanTreeFallback(target, limits, 0, { n: 0 }); removeTreeFallback(target); } else unlinkSync(target);
 }
 function renameFallback(stagingDir: string, name: string, anchor: string, rel: string): void {
   if (components(name).length !== 1) throw new SafeFsError('invalid-path', 'Staging name must be a single path component.');
@@ -361,7 +392,7 @@ export function readInside(anchor: string, rel: string, opts: ReadOpts): string 
 export function writeInside(anchor: string, rel: string, data: string | Buffer, opts: WriteOpts): void {
   assertTrustedAnchor(anchor); const mode = requireMode(), bytes = typeof data === 'string' ? Buffer.from(data, opts.encoding ?? 'utf8') : data;
   if (bytes.length > opts.maxBytes) throw new SafeFsError('too-large', `Content exceeds the ${opts.maxBytes}-byte limit.`);
-  try { if (mode === 'fd-relative') writeFd(anchor, rel, bytes, opts.mode ?? 0o600); else writeFileSync(containedPath(anchor, rel), bytes, { mode: opts.mode ?? 0o600 }); } catch (error) { throw remap(error); }
+  try { if (mode === 'fd-relative') writeFd(anchor, rel, bytes, opts.mode ?? 0o600, opts.exclusive); else writeFallback(anchor, rel, bytes, opts.mode ?? 0o600, opts.exclusive); } catch (error) { throw remap(error); }
 }
 /** Delete a single regular file at `rel` under the trusted `anchor`, refusing symlinks (see the module header on anchor trust). */
 export function unlinkInside(anchor: string, rel: string): void {
@@ -381,7 +412,7 @@ export function mkdirInside(anchor: string, rel: string): void {
 /** Recursively remove `rel` under the trusted `anchor`, refusing any symlink in the tree (see the module header on anchor trust). */
 export function rmrfInside(anchor: string, rel: string, opts: { maxEntries: number; maxDepth: number }): void {
   assertTrustedAnchor(anchor); const mode = requireMode();
-  try { if (mode === 'fd-relative') rmrfFd(anchor, rel, opts); else rmrfFallback(anchor, rel); } catch (error) { throw remap(error); }
+  try { if (mode === 'fd-relative') rmrfFd(anchor, rel, opts); else rmrfFallback(anchor, rel, opts); } catch (error) { throw remap(error); }
 }
 /** lstat-like metadata for `rel` under the trusted `anchor`, or null if absent (see the module header on anchor trust). */
 export function statInside(anchor: string, rel: string): SafeFsStat | null {

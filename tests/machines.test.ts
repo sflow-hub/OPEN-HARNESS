@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { generateKeyPairSync } from 'node:crypto';
 import { Machines, MachineError } from '../runtime/machines';
 import { generateRunnerKeyPair } from '../lib/runner-crypto';
+import { draftProfile } from '../lib/agent-profile';
 
 // The Machines constructor probes dockerStatus() for the 'local' machine's capabilities
 // (machines.ts:48-50); on a host with a wedged Docker daemon that costs 5s per instance and
@@ -10,6 +12,20 @@ import { generateRunnerKeyPair } from '../lib/runner-crypto';
 process.env.OPEN_HARNESS_MOCK ??= '1';
 
 function database() { const db = new DatabaseSync(':memory:'); db.exec('CREATE TABLE agent_profiles(id TEXT PRIMARY KEY,json TEXT NOT NULL)'); return db; }
+
+test('computer readiness requires Docker for both sandboxed access modes', () => {
+  const db = database(), machines = new Machines(db);
+  try {
+    const paired = machines.pair({ code: machines.createPairing({ name: 'Host only', platform: 'linux' }, 'https://coordinator.example').code, capabilities: { container: false, direct: true, desktop: false, virtualDesktop: false } });
+    const profile = draftProfile({ id: 'atlas', name: 'Atlas', role: 'Assistant', description: '', tone: 0, instructions: '', memory: [] });
+    for (const access of ['private', 'folders', 'direct'] as const) {
+      const result = machines.test(paired.machineId, { ...profile, computer: { ...profile.computer, access } });
+      assert.equal(result.ok, false);
+      if (access === 'direct') assert.match(result.message, /not sandboxed and is disabled/);
+      if (access !== 'direct') assert.match(result.message, /Container execution is unavailable/);
+    }
+  } finally { db.close(); }
+});
 
 test('pairing codes expire and remain single use', () => {
   const db = database(), machines = new Machines(db), pairing = machines.createPairing({ name: 'VPS', platform: 'linux' }, 'https://coordinator.example');
@@ -58,11 +74,35 @@ test('a runner encryption key is stored at pairing, backfilled by heartbeat, and
   // A later heartbeat without one must not wipe it, and nothing that is not an RSA JWK is kept.
   machines.heartbeat(keyless.machineId, {});
   assert.equal(machines.encryptionKey(keyless.machineId), publicKey);
-  const rejected = machines.pair({ code: machines.createPairing({ name: 'Bad VPS', platform: 'linux' }, 'https://coordinator.example').code, encryptionPublicKey: 'not-a-jwk' });
-  assert.equal(machines.encryptionKey(rejected.machineId), '');
+  assert.throws(() => machines.pair({ code: machines.createPairing({ name: 'Bad VPS', platform: 'linux' }, 'https://coordinator.example').code, encryptionPublicKey: 'not-a-jwk' }), /invalid encryption key/);
 
   const fresh = machines.pair({ code: machines.createPairing({ name: 'New VPS', platform: 'linux' }, 'https://coordinator.example').code, encryptionPublicKey: publicKey });
   assert.equal(machines.encryptionKey(fresh.machineId), publicKey);
+});
+
+test('invalid runner encryption keys neither consume pairing codes nor mutate heartbeats', async () => {
+  const db = database(), machines = new Machines(db), key = await generateRunnerKeyPair(), jwk = JSON.parse(key.publicKey);
+  try {
+    const pairing = machines.createPairing({ name: 'VPS', platform: 'linux' }, 'https://coordinator.example');
+    const weak = generateKeyPairSync('rsa', { modulusLength: 1024 }).publicKey.export({ format: 'jwk' });
+    const invalid = [null, {}, 'not-json', 'null', '[]', JSON.stringify({ kty: 'RSA' }), JSON.stringify(weak), key.privateKey, JSON.stringify({ ...jwk, d: '' }), JSON.stringify({ ...jwk, alg: 'RSA-OAEP' }), JSON.stringify({ ...jwk, use: 'sig' }), JSON.stringify({ ...jwk, key_ops: ['decrypt'] }), `${key.publicKey}${' '.repeat(16_000)}`];
+    const rejected = (error: unknown) => error instanceof MachineError && error.status === 400 && /invalid encryption key/.test(error.message);
+    for (const encryptionPublicKey of invalid) {
+      assert.throws(() => machines.pair({ code: pairing.code, encryptionPublicKey }), rejected);
+      assert.equal(db.prepare('SELECT used_at FROM machine_pairings WHERE id=?').get(pairing.id)?.used_at, null);
+      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM machines WHERE local=0').get()?.total, 0);
+    }
+    const paired = machines.pair({ code: pairing.code, encryptionPublicKey: key.publicKey });
+    const before = db.prepare('SELECT * FROM machines WHERE id=?').get(paired.machineId);
+    for (const encryptionPublicKey of invalid) {
+      assert.throws(() => machines.heartbeat(paired.machineId, { encryptionPublicKey, capabilities: { container: false, detail: 'must not persist' } }), rejected);
+      assert.deepEqual(db.prepare('SELECT * FROM machines WHERE id=?').get(paired.machineId), before);
+    }
+    machines.heartbeat(paired.machineId, { encryptionPublicKey: '' });
+    assert.equal(machines.encryptionKey(paired.machineId), key.publicKey);
+    const rotated = await generateRunnerKeyPair(); machines.heartbeat(paired.machineId, { encryptionPublicKey: rotated.publicKey });
+    assert.equal(machines.encryptionKey(paired.machineId), rotated.publicKey);
+  } finally { db.close(); }
 });
 
 test('revoking a computer invalidates its runner and ends the work queued for it', () => {
@@ -109,6 +149,40 @@ test('a finished command stops carrying the credentials it was dispatched with',
   assert.equal(machines.command(command.id)?.runId, 'run-1');
 });
 
+test('sealed imports are leased alone and later imports remain queued until another poll', () => {
+  const db = database(), machines = new Machines(db);
+  try {
+    const commands = [machines.enqueue('local', 'atlas', 'stop', {}), machines.enqueue('local', 'atlas', 'import-agent', { sealedTransfer: { encrypted: 'ciphertext-only' } }), machines.enqueue('local', 'scout', 'import-agent', { sealedTransfer: { encrypted: 'ciphertext-only' } }), machines.enqueue('local', 'scout', 'stop', {})];
+    commands.forEach((command, index) => db.prepare('UPDATE runner_commands SET created_at=? WHERE id=?').run(`2026-11-08T00:00:0${index}.000Z`, command.id));
+    for (let index = 0; index < commands.length; index++) {
+      assert.deepEqual(machines.poll('local').map(command => command.id), [commands[index].id]);
+      assert.equal(machines.command(commands[index].id)?.state, 'leased');
+      for (const pending of commands.slice(index + 1)) assert.equal(machines.command(pending.id)?.state, 'queued');
+    }
+    machines.finish('local', commands[1].id, { checksum: 'verified' });
+    assert.doesNotMatch(String(db.prepare('SELECT payload_json FROM runner_commands WHERE id=?').get(commands[1].id)?.payload_json), /sealedTransfer|ciphertext-only/);
+  } finally { db.close(); }
+});
+
+test('old runners cannot advertise native access or receive a persisted unsafe command', () => {
+  const db = database(), machines = new Machines(db);
+  try {
+    const paired = machines.pair({ code: machines.createPairing({ platform: 'linux' }, 'https://example.test').code, capabilities: { container: true, direct: true, desktop: true, virtualDesktop: true } });
+    assert.equal(machines.get(paired.machineId).capabilities.direct, false);
+    assert.equal(machines.get(paired.machineId).capabilities.desktop, false);
+    const profile = draftProfile({ id: 'atlas', name: 'Atlas', role: 'Assistant', description: '', tone: 0, instructions: '', memory: [] });
+    const legacy = { ...profile, computer: { ...profile.computer, access: 'direct' as const, desktop: 'existing' as const } };
+    for (const kind of ['run', 'probe-tools', 'probe-models', 'probe-runtime', 'import-agent']) {
+      const payload = kind === 'run' ? { snapshot: legacy } : { profile: legacy };
+      assert.throws(() => machines.enqueue(paired.machineId, 'atlas', kind, payload), /not sandboxed and is disabled/);
+      const command = machines.enqueue(paired.machineId, 'atlas', kind, {});
+      db.prepare('UPDATE runner_commands SET payload_json=? WHERE id=?').run(JSON.stringify(payload), command.id);
+      assert.deepEqual(machines.poll(paired.machineId), []);
+      assert.equal(machines.command(command.id)?.state, 'failed');
+    }
+  } finally { db.close(); }
+});
+
 for (const failed of [false, true]) test(`a ${failed ? 'failed' : 'completed'} probe drops its input credentials`, () => {
   const db = database(), machines = new Machines(db);
   const input = { apiKey: 'probe-api-key', env: { SECRET: 'probe-env-secret' }, baseUrl: 'https://provider.example' };
@@ -153,7 +227,9 @@ test('restart fails queued commands whose run is no longer active, keeping stops
   const live = machines.enqueue(paired.machineId, 'atlas', 'run', { runId: 'live-run' });
   const stop = machines.enqueue(paired.machineId, 'atlas', 'stop', { runId: 'interrupted-run' });
   const probe = machines.enqueue(paired.machineId, 'atlas', 'probe-tools', {});
-  assert.equal(machines.failOrphanedQueued(runId => runId === 'live-run'), 1);
+  const staleImport = machines.enqueue(paired.machineId, 'atlas', 'import-agent', { transferId: 'failed-transfer' });
+  assert.equal(machines.failOrphanedQueued(runId => runId === 'live-run'), 2);
+  assert.equal(machines.command(staleImport.id)?.state, 'failed');
   assert.equal(machines.command(orphan.id)?.state, 'failed');
   assert.match(String((machines.command(orphan.id)?.result as { error?: string })?.error), /coordinator restarted/);
   for (const kept of [live, stop, probe]) assert.equal(machines.command(kept.id)?.state, 'queued');

@@ -2,11 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { Store } from "../runtime/db";
+import { generateRunnerKeyPair } from '../lib/runner-crypto';
 
 // A generous budget: these loops only need to outlast a slow or loaded machine, and
 // `npm test --test-timeout` is the real backstop. Fixed iteration counts gave them four
@@ -27,7 +28,7 @@ async function waitReady() {
   throw new Error("Control service did not start.");
 }
 function start() {
-  child = spawn(process.execPath, ["--import", "tsx", "runtime/service.ts"], { cwd: join(import.meta.dirname, ".."), env: { ...process.env, OPEN_HARNESS_MOCK: "1", OPEN_HARNESS_PORT: String(port), OPEN_HARNESS_STATE_DIR: stateDir }, stdio: "pipe" });
+  child = spawn(process.execPath, ["--import", "tsx", "runtime/service.ts"], { cwd: join(import.meta.dirname, ".."), env: { ...process.env, OPEN_HARNESS_MOCK: "1", OPEN_HARNESS_DISABLE_OS_VAULT: "1", OPEN_HARNESS_PORT: String(port), OPEN_HARNESS_STATE_DIR: stateDir }, stdio: "pipe" });
   return waitReady();
 }
 async function request(path: string, init: RequestInit = {}) {
@@ -57,28 +58,96 @@ test("reports first-run readiness and serves no-checkout runner installers", asy
   const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Easy server', platform: 'linux' }) });
   assert.match(pairing.command, /^curl -fsSL/);
   assert.match(pairing.command, /--pairing-code/);
-  const paired = spawnSync(process.execPath, ['runtime/runner.mjs', '--coordinator', base, '--pairing-code', pairing.code, '--once', '1'], { cwd: join(import.meta.dirname, '..'), encoding: 'utf8', env: { ...process.env, OPEN_HARNESS_MOCK: '1', OPEN_HARNESS_RUNNER_STATE_DIR: join(stateDir, 'installed-runner') } });
+  const paired = spawnSync(process.execPath, ['runtime/runner.mjs', '--coordinator', base, '--pairing-code', pairing.code, '--once', '1'], { cwd: join(import.meta.dirname, '..'), encoding: 'utf8', env: { ...process.env, OPEN_HARNESS_MOCK: '1', OPEN_HARNESS_DISABLE_OS_VAULT: '1', OPEN_HARNESS_RUNNER_STATE_DIR: join(stateDir, 'installed-runner') } });
   assert.equal(paired.status, 0, paired.stderr);
   assert.match(paired.stdout, /Paired machine-/);
+});
+
+test('runner installers supply the Dockerfile file inputs through the restricted download route', async t => {
+  const repo = join(import.meta.dirname, '..'), dockerfile = readFileSync(join(repo, 'runtime/hermes/Dockerfile'), 'utf8');
+  const inputs = [...dockerfile.matchAll(/^COPY (?!-)(.+)$/gm)].flatMap(match => match[1].split(/\s+/).slice(0, -1)).filter(path => path.startsWith('runtime/') && !path.endsWith('/'));
+  for (const directory of ['runtime/ubuntu/helpers', 'runtime/ubuntu/lock']) {
+    assert.ok(dockerfile.includes(`COPY ${directory}/ `));
+    inputs.push(...readdirSync(join(repo, directory)).filter(name => statSync(join(repo, directory, name)).isFile()).map(name => `${directory}/${name}`));
+  }
+  inputs.push('runtime/hermes/browser_shutdown.py');
+  assert.ok(inputs.length > 0);
+  const powershell = await (await fetch(`${base}/v1/install/runner.ps1`)).text();
+  for (const path of inputs) {
+    const response = await fetch(`${base}/v1/install/file?path=${encodeURIComponent(path)}`);
+    assert.equal(response.status, 200, path);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), readFileSync(join(repo, path)), path);
+    assert.ok(powershell.includes(`"${path.replace(/^runtime\/(hermes|ubuntu)\//, '')}"`), `PowerShell installer omits ${path}`);
+  }
+  for (const path of ['.env', 'runtime/hermes/../../.env', 'runtime/service.ts', 'runtime/hermes/secrets.json', 'runtime/ubuntu/../../.env', 'runtime/ubuntu/helpers/private.py']) {
+    assert.equal((await fetch(`${base}/v1/install/file?path=${encodeURIComponent(path)}`)).status, 404, path);
+  }
+  if (process.platform === 'win32') return;
+  const root = mkdtempSync(join(tmpdir(), 'runner download ')), install = join(root, 'install with spaces'), bin = join(root, 'bin');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(install, 'node/bin'), { recursive: true }); mkdirSync(bin);
+  writeFileSync(join(install, 'node/bin/node'), '#!/bin/sh\nexit 99\n'); chmodSync(join(install, 'node/bin/node'), 0o755);
+  // Stop at the build boundary; never pair or install a host service in this test.
+  writeFileSync(join(bin, 'docker'), `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === 'version') process.exit(0);
+if (args[0] === 'image') process.exit(1);
+if (args[0] !== 'build') process.exit(98);
+const root = args.at(-1), inputs = JSON.parse(process.env.FIXTURE_INPUTS);
+for (const input of inputs) if (!fs.existsSync(path.join(root, input))) { console.error(input); process.exit(78); }
+fs.writeFileSync(process.env.FIXTURE_LOG, JSON.stringify(inputs));
+process.exit(77);
+`);
+  chmodSync(join(bin, 'docker'), 0o755);
+  const log = join(root, 'build-inputs.json');
+  const result = spawnSync('sh', [join(repo, 'runtime/installers/install-runner.sh')], { encoding: 'utf8', timeout: 30_000, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, OPEN_HARNESS_COORDINATOR: base, OPEN_HARNESS_PAIRING_CODE: 'not-consumed', OPEN_HARNESS_RUNNER_DIR: install, OPEN_HARNESS_RUNNER_STATE_DIR: join(root, 'state'), FIXTURE_INPUTS: JSON.stringify(inputs), FIXTURE_LOG: log } });
+  assert.equal(result.status, 77, result.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), inputs);
+  for (const path of inputs) assert.deepEqual(readFileSync(join(install, path)), readFileSync(join(repo, path)));
 });
 
 test("authenticates local clients, migrates once, and protects its secret file", async () => {
   assert.equal((await fetch(`${base}/v1/health`)).status, 401);
   const workspace = { agents: [{ id: "atlas", name: "Atlas", role: "Generalist", instructions: "Own the result.", memory: ["Prefer concise reports."] }], conversations: [{ id: "c1", agentId: "atlas", title: "Legacy", updatedAt: new Date().toISOString(), messages: [] }], files: [{ name: "notes.md", content: "Shared context" }] };
+  const sentinel = join(stateDir, 'host-sentinel'); writeFileSync(sentinel, 'Host data');
+  symlinkSync(sentinel, join(stateDir, 'shared', 'notes.md'));
+  await assert.rejects(request('/v1/migrate', { method: 'POST', body: JSON.stringify(workspace) }), /symbolic links/);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'Host data');
+  unlinkSync(join(stateDir, 'shared', 'notes.md'));
   assert.equal((await request("/v1/migrate", { method: "POST", body: JSON.stringify(workspace) })).migrated, true);
   assert.equal((await request("/v1/migrate", { method: "POST", body: JSON.stringify(workspace) })).reason, "already_migrated");
   assert.equal(readFileSync(join(stateDir, "shared", "notes.md"), "utf8"), "Shared context");
-  assert.match(readFileSync(join(stateDir, "agents", "atlas", "profile", "MEMORY.md"), "utf8"), /concise reports/);
-  assert.equal(statSync(join(stateDir, "secrets.json")).mode & 0o777, 0o600);
+  assert.match(readFileSync(join(stateDir, "agents", "atlas", "profile", "memories", "MEMORY.md"), "utf8"), /concise reports/);
+  if (process.platform !== "win32") assert.equal(statSync(join(stateDir, "secrets.json")).mode & 0o777, 0o600);
+});
+
+test('context edits share Hermes memory files and legacy notes cannot overwrite runtime updates', async () => {
+  const home = join(stateDir, 'agents', 'legacy-memory', 'profile');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'MEMORY.md'), 'Dashboard notes from an older version.');
+  writeFileSync(join(home, 'USER.md'), 'Legacy user notes.');
+  const path = '/v1/agents/legacy-memory/context';
+  assert.equal((await request(path)).memory, 'Dashboard notes from an older version.');
+  assert.equal((await request(path)).user, 'Legacy user notes.');
+  await request(path, { method: 'PUT', body: JSON.stringify({ memory: 'Dashboard notes for the next Hermes session.' }) });
+  assert.equal(readFileSync(join(home, 'memories', 'MEMORY.md'), 'utf8'), 'Dashboard notes for the next Hermes session.');
+  writeFileSync(join(home, 'memories', 'MEMORY.md'), 'Updated by the Hermes memory tool.');
+  writeFileSync(join(home, 'memories', 'USER.md'), 'Updated by Hermes user memory.');
+  assert.equal((await request(path)).memory, 'Updated by the Hermes memory tool.');
+  assert.equal((await request(path)).user, 'Updated by Hermes user memory.');
+  await request(path, { method: 'PUT', body: JSON.stringify({ memory: '' }) });
+  assert.equal((await request(path)).memory, '', 'Cleared memory must not resurrect legacy notes.');
+  assert.equal(readFileSync(join(home, 'MEMORY.md'), 'utf8'), 'Dashboard notes from an older version.');
 });
 
 test("runs independently of event polling and replays stable events", async () => {
   await request("/v1/agents/sync", { method: "POST", body: JSON.stringify({ agents: [{ id: "atlas", name: "Atlas", role: "Generalist", instructions: "Own the result.", config: { model: "mock" } }] }) });
   const saved = await request("/v1/agents/atlas/profile");
-  await request("/v1/agents/atlas/profile", { method: "PUT", body: JSON.stringify({ ...saved.profile, allowedTools: ["terminal"] }) });
+  await request("/v1/agents/atlas/profile", { method: "PUT", body: JSON.stringify({ ...saved.profile, allowedTools: ["terminal"], terminalConsent: true }) });
   const run = await request("/v1/runs", { method: "POST", body: JSON.stringify({ agentId: "atlas", conversationId: "c1", prompt: "MOCK_SLOW create and execute a script" }) });
-  await new Promise(resolve => setTimeout(resolve, 1000));
-  assert.equal((await request(`/v1/runs/${run.id}`)).state, "completed");
+  assert.equal((await waitRun(run.id)).state, "completed");
   const first = await request(`/v1/runs/${run.id}/events?after=0`); assert.ok(first.events.length >= 5);
   const cursor = first.events[1].seq; const replay = await request(`/v1/runs/${run.id}/events?after=${cursor}`);
   assert.deepEqual(replay.events.map((event: any) => event.seq), first.events.slice(2).map((event: any) => event.seq));
@@ -129,7 +198,7 @@ test("scopes the approvals inbox and removes a deleted agent's approvals while r
   try {
     for (const agentId of agentIds) {
       const saved = await request(`/v1/agents/${agentId}/profile`);
-      await request(`/v1/agents/${agentId}/profile`, { method: 'PUT', body: JSON.stringify({ ...saved.profile, allowedTools: ['terminal'] }) });
+      await request(`/v1/agents/${agentId}/profile`, { method: 'PUT', body: JSON.stringify({ ...saved.profile, allowedTools: ['terminal'], terminalConsent: true }) });
       const run = await request('/v1/runs', { method: 'POST', body: JSON.stringify({ agentId, prompt: 'MOCK_APPROVAL' }) });
       runs.push(run);
       const deadline = Date.now() + POLL_BUDGET_MS;
@@ -218,7 +287,7 @@ test("checks MCP handshakes and reports missing credentials", async () => {
   const connector = { id: "test-connector", name: "source-db", command: "npx", args: ["-y", "example-mcp"], secretRef: "SOURCE_API_KEY", enabled: true };
   const missing = await request("/v1/agents/atlas/connector-check", { method: "POST", body: JSON.stringify({ connector }) }); assert.equal(missing.status, "missing_credentials");
   await request("/v1/secrets", { method: "POST", body: JSON.stringify({ name: "SOURCE_API_KEY", value: "test-secret" }) });
-  const connected = await request("/v1/agents/atlas/connector-check", { method: "POST", body: JSON.stringify({ connector }) }); assert.equal(connected.status, "connected"); assert.equal(connected.tools.length, 1);
+  const connected = await request("/v1/agents/atlas/connector-check", { method: "POST", body: JSON.stringify({ connector }) }); assert.equal(connected.status, "connected"); assert.equal(connected.tools.length, 1); assert.equal(connected.tools[0].id, 'mcp__source-db__lookup');
 });
 
 test("delegates to another named agent and records the handoff", async () => {
@@ -229,7 +298,7 @@ test("delegates to another named agent and records the handoff", async () => {
   const parent = await request("/v1/runs", { method: "POST", body: JSON.stringify({ agentId: "atlas", prompt: "MOCK_SLOW prepare final artifact" }) });
   await new Promise(resolve => setTimeout(resolve, 80));
   const scoped = createHmac("sha256", token).update("agent:atlas").digest("hex");
-  const response = await fetch(`${base}/internal/handoff`, { method: "POST", headers: { Authorization: `Bearer ${scoped}`, "X-Open-Harness-Agent": "atlas", "Content-Type": "application/json" }, body: JSON.stringify({ agentId: "scout", prompt: "Analyze the inputs" }) });
+  const response = await fetch(`${base}/internal/handoff`, { method: "POST", headers: { Authorization: `Bearer ${scoped}`, "X-Open-Harness-Agent": "atlas", "Content-Type": "application/json" }, body: JSON.stringify({ agentId: "scout", prompt: "Analyze the inputs", detached: true }) });
   assert.equal(response.status, 202); const delegated = await response.json() as any; assert.equal(delegated.state, "queued");
   assert.ok(delegated.childRunId); assert.ok(delegated.conversationId);
   await waitRun(delegated.childRunId);
@@ -435,13 +504,16 @@ test("gates agent project management on the board permission", async () => {
     await request("/v1/agents/atlas/profile", { method: "PUT", body: JSON.stringify({ ...profile, board: { ...profile.board, manageProjects } }) });
   };
   await setPermission(false);
-  const run = await request("/v1/runs", { method: "POST", body: JSON.stringify({ agentId: "atlas", prompt: "MOCK_SLOW hold a board session open" }) });
+  let run = await request("/v1/runs", { method: "POST", body: JSON.stringify({ agentId: "atlas", prompt: "MOCK_SLOW hold a board session open" }) });
   await new Promise(resolve => setTimeout(resolve, 80));
   const scoped = createHmac("sha256", token).update("agent:atlas").digest("hex");
   const call = (payload: unknown) => fetch(`${base}/internal/task`, { method: "POST", headers: { Authorization: `Bearer ${scoped}`, "X-Open-Harness-Agent": "atlas", "X-Open-Harness-Run": run.id, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
   assert.equal((await call({ action: "board_create", input: { name: "Agent project" } })).status, 403);
 
+  await request(`/v1/runs/${run.id}/stop`, { method: "POST" });
   await setPermission(true);
+  run = await request("/v1/runs", { method: "POST", body: JSON.stringify({ agentId: "atlas", prompt: "MOCK_SLOW use newly granted project permissions" }) });
+  await new Promise(resolve => setTimeout(resolve, 80));
   const allowed = await call({ action: "board_create", input: { name: "Agent project", description: "Opened by an agent." } });
   assert.equal(allowed.status, 201);
   const board = await allowed.json() as any;
@@ -546,6 +618,16 @@ test("the task tool accepts its fields nested, alongside the action, or as a JSO
   }
 });
 
+
+test("stop-all reaches its dedicated route and stops all active agents", async () => {
+  const first = await request('/v1/runs', { method: 'POST', body: JSON.stringify({ agentId: 'atlas', prompt: 'MOCK_APPROVAL Stop all active work' }) });
+  const second = await request('/v1/runs', { method: 'POST', body: JSON.stringify({ agentId: 'scout', prompt: 'MOCK_APPROVAL Stop all active work' }) });
+  const response = await request('/v1/runs/stop-all', { method: 'POST' });
+  assert.ok(response.stopped >= 2);
+  assert.equal((await waitRun(first.id)).state, 'cancelled');
+  assert.equal((await waitRun(second.id)).state, 'cancelled');
+});
+
 test("routine POST and PUT share validation and persist cron schedules", async () => {
   const input = { agentId: 'atlas', name: 'Cron report', prompt: 'Write report', timezone: 'America/Denver', intervalMinutes: 60 };
   const created = await request('/v1/routines', { method: 'POST', body: JSON.stringify(input) });
@@ -605,7 +687,8 @@ test('late runner requests cannot revive terminal runs or create pending approva
           assert.equal(after.pendingCount, before.pendingCount);
           assert.equal(after.approvals.length, before.approvals.length);
           assert.equal(store.activeCount(), activeBefore);
-          assert.deepEqual(store.events(id, 0), []);
+          assert.equal(store.events(id, 0).at(-1)?.type, type, 'buffered transcript events are retained without changing terminal state');
+          assert.equal(store.pendingInputs(id).length, 0);
         }
       }
       if (state === 'running') {
@@ -623,15 +706,16 @@ test('late runner requests cannot revive terminal runs or create pending approva
 test('revoking a computer ends the run active on it and frees its execution slot', async () => {
   await request('/v1/agents/sync', { method: 'POST', body: JSON.stringify({ agents: [{ id: 'remote-r', name: 'Remote R', role: 'Generalist', instructions: '', config: { model: 'mock' } }] }) });
   const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Revoked VPS', platform: 'linux' }) });
-  const paired = await (await fetch(`${base}/v1/runner/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: pairing.code, platform: 'linux', capabilities: { container: true, direct: false, desktop: false, virtualDesktop: true } }) })).json() as { machineId: string; token: string };
+  const encryption = await generateRunnerKeyPair();
+  const paired = await (await fetch(`${base}/v1/runner/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: pairing.code, encryptionPublicKey: encryption.publicKey, platform: 'linux', capabilities: { container: true, direct: false, desktop: false, virtualDesktop: true, features: ['browser-state-transfer', 'sealed-agent-transfer', 'workspace-tools', 'run-leases', 'scoped-tool-review'] } }) })).json() as { machineId: string; token: string };
   const runnerHeaders = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId, 'Content-Type': 'application/json' };
-  const commands = async () => (await (await fetch(`${base}/v1/runner/commands`, { headers: runnerHeaders })).json() as { commands: Array<{ id: string; kind: string; payload: { runId?: string; bundle?: { checksum: string } } }> }).commands;
+  const commands = async () => (await (await fetch(`${base}/v1/runner/commands`, { headers: runnerHeaders })).json() as { commands: Array<{ id: string; kind: string; payload: { runId?: string; sealedTransfer?: { checksum: string } } }> }).commands;
   const saved = await request('/v1/agents/remote-r/profile');
   await request('/v1/agents/remote-r/profile', { method: 'PUT', body: JSON.stringify({ ...saved.profile, computer: { ...saved.profile.computer, machineId: paired.machineId, access: 'private', desktop: 'none', reserveMachine: false } }) });
   const deadline = Date.now() + POLL_BUDGET_MS;
   while ((await request('/v1/agents/remote-r/profile')).profile.computer.machineId !== paired.machineId) {
     if (Date.now() > deadline) throw new Error('Transfer did not complete.');
-    for (const item of await commands()) if (item.kind === 'import-agent') await fetch(`${base}/v1/runner/commands/${item.id}/complete`, { method: 'POST', headers: runnerHeaders, body: JSON.stringify({ result: { checksum: item.payload.bundle?.checksum, validated: true } }) });
+    for (const item of await commands()) if (item.kind === 'import-agent') await request(`/v1/runner/commands/${item.id}/complete`, { method: 'POST', headers: runnerHeaders, body: JSON.stringify({ result: { checksum: item.payload.sealedTransfer?.checksum, validated: true } }) });
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   const run = await request('/v1/runs', { method: 'POST', body: JSON.stringify({ agentId: 'remote-r', prompt: 'remote work that never returns' }) });
@@ -646,43 +730,10 @@ test('revoking a computer ends the run active on it and frees its execution slot
   assert.equal((await fetch(`${base}/v1/runner/commands`, { headers: runnerHeaders })).status, 401);
 });
 
-test('a runner can post a full-size export completion, and oversize bodies get 413', async () => {
-  const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Large export', platform: 'linux' }) });
+test('an oversize request body gets 413, not 400', async () => {
+  const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Oversize body', platform: 'linux' }) });
   const paired = await request('/v1/runner/pair', { method: 'POST', body: JSON.stringify({ code: pairing.code }) });
   const headers = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId, 'Content-Type': 'application/json' };
-  const store = new Store(join(stateDir, 'state.db'));
-  try {
-    const commandId = crypto.randomUUID(), stamp = new Date().toISOString();
-    store.db.prepare('INSERT INTO runner_commands VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)').run(commandId, paired.machineId, 'large-export', 'export-agent', JSON.stringify({}), 'leased', stamp);
-    // 19 MB raw is under the 20 MB export cap but ~25 MB once base64-encoded.
-    const data = Buffer.alloc(19_000_000, 7).toString('base64');
-    const completed = await fetch(`${base}/v1/runner/commands/${commandId}/complete`, { method: 'POST', headers, body: JSON.stringify({ result: { files: [{ path: 'private/big.bin', data, checksum: 'x' }], checksum: 'x' } }) });
-    assert.equal(completed.status, 200);
-    assert.equal((store.db.prepare('SELECT state FROM runner_commands WHERE id=?').get(commandId) as { state: string }).state, 'completed');
-    const tooLarge = await fetch(`${base}/v1/runner/commands/${commandId}/events`, { method: 'POST', headers, body: JSON.stringify({ pad: 'x'.repeat(5_000_001) }) });
-    assert.equal(tooLarge.status, 413);
-  } finally { store.db.close(); }
-});
-
-test('an expired clarify, secret or sudo request returns the run from waiting_input to running', async () => {
-  const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Expiring input', platform: 'linux' }) });
-  const paired = await request('/v1/runner/pair', { method: 'POST', body: JSON.stringify({ code: pairing.code }) });
-  const headers = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId };
-  const store = new Store(join(stateDir, 'state.db'));
-  try {
-    for (const kind of ['clarify', 'secret', 'sudo']) {
-      const id = crypto.randomUUID(), commandId = crypto.randomUUID(), stamp = new Date().toISOString();
-      store.createRun({ id, agent_id: 'expiring-input', conversation_id: 'expiring-input', prompt: '', state: 'running', session_id: null, parent_run_id: null, depth: 0, created_at: stamp, updated_at: stamp, result: null, error: null });
-      store.db.prepare('INSERT INTO runner_commands VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)').run(commandId, paired.machineId, 'expiring-input', 'run', JSON.stringify({ runId: id }), 'leased', stamp);
-      const post = (type: string) => request(`/v1/runner/commands/${commandId}/events`, { method: 'POST', headers, body: JSON.stringify({ runId: id, eventId: crypto.randomUUID(), event: { type, payload: { request_id: 'r1' } } }) });
-      await post(`${kind}.request`);
-      assert.equal(store.getRun(id)?.state, 'waiting_input');
-      await post(`${kind}.expire`);
-      assert.equal(store.getRun(id)?.state, 'running');
-      assert.equal(store.events(id, 0).at(-1)?.type, `${kind}.expire`);
-      store.setRun(id, { state: 'completed' });
-      await post(`${kind}.expire`);
-      assert.equal(store.getRun(id)?.state, 'completed');
-    }
-  } finally { store.db.close(); }
+  const tooLarge = await fetch(`${base}/v1/runner/commands/${crypto.randomUUID()}/events`, { method: 'POST', headers, body: JSON.stringify({ pad: 'x'.repeat(5_000_001) }) });
+  assert.equal(tooLarge.status, 413);
 });

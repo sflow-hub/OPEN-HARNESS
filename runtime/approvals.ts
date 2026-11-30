@@ -2,7 +2,8 @@ import type { Store, RunState } from "./db";
 import type { ApprovalItem } from "../lib/control-client";
 
 export function reconcileApproval(state: string, runState: RunState): ApprovalItem["state"] {
-  return state === "pending" ? (["completed", "failed", "cancelled", "interrupted"].includes(runState) ? "expired" : "pending") : state === "expired" ? "expired" : "resolved";
+  if (["pending", "submitting", "submitted"].includes(state)) return ["completed", "failed", "cancelled", "interrupted"].includes(runState) ? "expired" : state as "pending" | "submitting" | "submitted";
+  return state === "expired" ? "expired" : "resolved";
 }
 
 export function approvalSummary(payloadJson: string): ApprovalItem["summary"] {
@@ -28,14 +29,14 @@ export function approvalSummary(payloadJson: string): ApprovalItem["summary"] {
 
 export function listApprovals(store: Store, { state = "pending", limit = 100, agentId }: { state?: "pending" | "resolved" | "all"; limit?: number; agentId?: string } = {}) {
   if (!["pending", "resolved", "all"].includes(state) || !Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid approval state or limit.");
-  const effectiveState = "CASE WHEN a.state='pending' AND r.state IN ('completed','failed','cancelled','interrupted') THEN 'expired' WHEN a.state IN ('pending','expired') THEN a.state ELSE 'resolved' END";
+  const effectiveState = "CASE WHEN a.state IN ('pending','submitting','submitted') AND r.state IN ('completed','failed','cancelled','interrupted') THEN 'expired' WHEN a.state IN ('pending','submitting','submitted','expired') THEN a.state ELSE 'resolved' END";
   const clauses: string[] = [], params: string[] = [];
   if (agentId !== undefined) { clauses.push("r.agent_id=?"); params.push(agentId); }
   const from = "FROM approvals a JOIN runs r ON r.id=a.run_id LEFT JOIN agents g ON g.id=r.agent_id";
-  const pendingCount = Number((store.db.prepare(`SELECT COUNT(*) n ${from} WHERE ${[...clauses, `${effectiveState}='pending'`].join(" AND ")}`).get(...params) as { n: number }).n);
-  if (state !== "all") { clauses.push(state === "resolved" ? `${effectiveState}!='pending'` : `${effectiveState}='pending'`); }
+  const pendingCount = Number((store.db.prepare(`SELECT COUNT(*) n ${from} WHERE ${[...clauses, `${effectiveState} IN ('pending','submitting','submitted')`].join(" AND ")}`).get(...params) as { n: number }).n);
+  if (state !== "all") { clauses.push(state === "resolved" ? `${effectiveState} NOT IN ('pending','submitting','submitted')` : `${effectiveState} IN ('pending','submitting','submitted')`); }
   type Row = { id: string; run_id: string; agent_id: string; agent_name: string; conversation_id: string; run_state: RunState; run_created_at: string; state: string; created_at: string; resolved_at: string | null; payload_json: string };
   const rows = store.db.prepare(`SELECT a.*, r.agent_id, COALESCE(g.name,r.agent_id) agent_name, r.conversation_id, r.state run_state, r.created_at run_created_at ${from} ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY a.created_at DESC, a.id DESC LIMIT ?`).all(...params, Math.min(limit, 200)) as Row[];
-  const approvals: ApprovalItem[] = rows.map(row => ({ id: row.id, runId: row.run_id, agentId: row.agent_id, agentName: row.agent_name, conversationId: row.conversation_id, runState: row.run_state, runCreatedAt: row.run_created_at, state: reconcileApproval(row.state, row.run_state), decision: ["pending", "expired"].includes(row.state) ? null : row.state, createdAt: row.created_at, resolvedAt: row.resolved_at, ageMs: Math.max(0, Date.now() - Date.parse(row.created_at) || 0), summary: approvalSummary(row.payload_json) }));
+  const approvals: ApprovalItem[] = rows.map(row => ({ id: row.id, runId: row.run_id, agentId: row.agent_id, agentName: row.agent_name, conversationId: row.conversation_id, runState: row.run_state, runCreatedAt: row.run_created_at, state: reconcileApproval(row.state, row.run_state), decision: ["pending", "submitting", "submitted", "expired"].includes(row.state) ? null : row.state, createdAt: row.created_at, resolvedAt: row.resolved_at, ageMs: Math.max(0, Date.now() - Date.parse(row.created_at) || 0), summary: approvalSummary(row.payload_json) }));
   return { approvals, pendingCount };
 }
