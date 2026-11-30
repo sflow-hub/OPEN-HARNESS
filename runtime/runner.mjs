@@ -1526,9 +1526,13 @@ async function control(command3) {
       if (command3.kind === "probe-runtime") {
         const probeInput = { ...command3.payload.input || {} };
         if (probeInput.action === "computer") probeInput.desktop = profile.computer.desktop;
-        if (probeInput.action === "connection" && !probeInput.apiKey) probeInput.apiKey = localSecrets[profile.effectiveModel.credentialRef] || "";
+        if (probeInput.action === "connection" && !probeInput.apiKey) {
+          const ref = String(probeInput.apiKeyRef || profile.effectiveModel.credentialRef || "");
+          probeInput.apiKey = dispatched[ref] || localSecrets[ref] || "";
+        }
+        delete probeInput.apiKeyRef;
         if (probeInput.action === "mcp" && probeInput.env) {
-          for (const name of Object.keys(probeInput.env)) if (!probeInput.env[name] && localSecrets[name]) probeInput.env[name] = localSecrets[name];
+          for (const name of Object.keys(probeInput.env)) if (!probeInput.env[name]) probeInput.env[name] = dispatched[name] || localSecrets[name] || "";
         }
         if (direct) {
           const result = spawnSync5(process.env.HERMES_PYTHON || "python3", [join5(import.meta.dirname, "hermes", "inspect_runtime.py")], { input: JSON.stringify(probeInput) + "\n", encoding: "utf8", env: { ...process.env, HERMES_HOME: join5(agentRoot, "profile") }, maxBuffer: 5e6, timeout: 25e3 });

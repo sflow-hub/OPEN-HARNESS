@@ -182,8 +182,11 @@ async function control(command: RunnerCommand) {
       if (command.kind === 'probe-runtime') {
         const probeInput = { ...(command.payload.input || {}) } as any;
         if (probeInput.action === 'computer') probeInput.desktop = profile.computer.desktop;
-        if (probeInput.action === 'connection' && !probeInput.apiKey) probeInput.apiKey = localSecrets[profile.effectiveModel.credentialRef] || '';
-        if (probeInput.action === 'mcp' && probeInput.env) for (const name of Object.keys(probeInput.env)) if (!probeInput.env[name] && localSecrets[name]) probeInput.env[name] = localSecrets[name];
+        // The coordinator names draft credentials (apiKeyRef, blank env values) and seals their
+        // values into encryptedSecrets, so no plaintext key sits in its runner_commands table.
+        if (probeInput.action === 'connection' && !probeInput.apiKey) { const ref = String(probeInput.apiKeyRef || profile.effectiveModel.credentialRef || ''); probeInput.apiKey = dispatched[ref] || localSecrets[ref] || ''; }
+        delete probeInput.apiKeyRef;
+        if (probeInput.action === 'mcp' && probeInput.env) for (const name of Object.keys(probeInput.env)) if (!probeInput.env[name]) probeInput.env[name] = dispatched[name] || localSecrets[name] || '';
         if (direct) { const result = spawnSync(process.env.HERMES_PYTHON || 'python3', [join(import.meta.dirname, 'hermes', 'inspect_runtime.py')], { input: JSON.stringify(probeInput) + '\n', encoding: 'utf8', env: { ...process.env, HERMES_HOME: join(agentRoot, 'profile') }, maxBuffer: 5_000_000, timeout: 25_000 }); if (result.status || !result.stdout) throw new Error(result.stderr || 'Native runtime probe failed.'); await finish(command, JSON.parse(result.stdout)); }
         else await finish(command, await runtimeProbe(ensureContainer(profile.id, stateRoot, profile.computer, command.payload.teamIds || [], () => busyAgents.has(profile.id)), probeInput));
         return;

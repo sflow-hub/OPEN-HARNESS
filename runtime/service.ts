@@ -177,21 +177,23 @@ function reassignCredential(from: string, to: string) {
   }
   return updated;
 }
-function selectedSecrets(profile: AgentProfile, effective: ReturnType<Profiles['effective']>) {
-  const names = new Set([effective.credentialRef, ...profile.connectors.filter(item => item.enabled).map(item => item.secretRef)].filter(Boolean));
+function selectedSecrets(profile: AgentProfile, effective: ReturnType<Profiles['effective']>, extra: string[] = []) {
+  const names = new Set([effective.credentialRef, ...profile.connectors.filter(item => item.enabled).map(item => item.secretRef), ...extra].filter(Boolean));
   const available = secrets.environment(); return Object.fromEntries([...names].filter(name => available[name]).map(name => [name, available[name]]));
 }
 // A dispatched command is a durable row, so a provider key must never travel through it in
 // the clear: it would outlive the run in state.db with no way to notice. Each value is
 // sealed to the runner's own public key, which only that machine can open.
-async function dispatchSecrets(machineId: string, profile: AgentProfile, effective: ReturnType<Profiles['effective']>) {
-  const plain = selectedSecrets(profile, effective);
+async function dispatchSecrets(machineId: string, profile: AgentProfile, effective: ReturnType<Profiles['effective']>, extra: string[] = []) {
+  const plain = selectedSecrets(profile, effective, extra);
   if (!Object.keys(plain).length) return {};
   const key = machines.encryptionKey(machineId);
   if (!key) throw new MachineError('This computer has not published its encryption key yet. It is sent on every heartbeat, so wait a few seconds for it to check in, or pair it again.', 409);
   return Object.fromEntries(await Promise.all(Object.entries(plain).map(async ([name, value]) => [name, await encryptRunnerSecret(key, value)])));
 }
-async function runnerProbe(profile: AgentProfile, kind: 'probe-tools' | 'probe-runtime' | 'probe-models' | 'probe-sandbox', input?: unknown) { profiles.checkDirect(profile.computer); const machine = machines.canAssign(profile.computer.machineId, profile.id); if (machine.status !== 'online') throw new MachineError(`${machine.name} is offline. Reconnect it before checking this setting.`, 409); const effectiveModel = profiles.effective(profile); return waitRunnerCommand(machines.enqueue(machine.id, profile.id, kind, { teamIds: teams.activeTeamIds(profile.id), profile: { ...profile, effectiveModel }, input, encryptedSecrets: await dispatchSecrets(machine.id, profile, effectiveModel), coordinationToken: agentToken(profile.id) }).id); }
+// Draft credentials a probe needs (a model or connector not saved yet) travel sealed with
+// the other secrets, named by extraSecretRefs; the probe input carries only their names.
+async function runnerProbe(profile: AgentProfile, kind: 'probe-tools' | 'probe-runtime' | 'probe-models' | 'probe-sandbox', input?: unknown, extraSecretRefs: string[] = []) { profiles.checkDirect(profile.computer); const machine = machines.canAssign(profile.computer.machineId, profile.id); if (machine.status !== 'online') throw new MachineError(`${machine.name} is offline. Reconnect it before checking this setting.`, 409); const effectiveModel = profiles.effective(profile); return waitRunnerCommand(machines.enqueue(machine.id, profile.id, kind, { teamIds: teams.activeTeamIds(profile.id), profile: { ...profile, effectiveModel }, input, encryptedSecrets: await dispatchSecrets(machine.id, profile, effectiveModel, extraSecretRefs), coordinationToken: agentToken(profile.id) }).id); }
 
 async function executeRemote(run: RunRow, snapshot: AgentProfile & { effectiveModel: ReturnType<Profiles['effective']> }) {
   const machine = machines.canAssign(snapshot.computer.machineId, run.agent_id);
@@ -736,7 +738,7 @@ const server = createServer(async (req, res) => {
         const baseUrl = model.baseUrl || endpoints[model.provider];
         if (!baseUrl) return json(res, 200, { ok: false, message: 'This provider does not expose a compatible model-list endpoint. Model authentication will be checked by Hermes at task start.' });
         ensureProfileDirs(id);
-        try { return json(res, 200, profile.computer.machineId === 'local' ? await runtimeProbe(ensureContainer(id, root, profile.computer, teams.activeTeamIds(id), () => store.agentBusy(id)), { action: 'connection', baseUrl, apiKey: secrets.environment()[model.credentialRef] || '' }) : await runnerProbe(profile, 'probe-runtime', { action: 'connection', baseUrl, apiKey: secrets.environment()[model.credentialRef] || '' })); }
+        try { return json(res, 200, profile.computer.machineId === 'local' ? await runtimeProbe(ensureContainer(id, root, profile.computer, teams.activeTeamIds(id), () => store.agentBusy(id)), { action: 'connection', baseUrl, apiKey: secrets.environment()[model.credentialRef] || '' }) : await runnerProbe(profile, 'probe-runtime', { action: 'connection', baseUrl, apiKeyRef: model.credentialRef || '' }, [model.credentialRef].filter(Boolean))); }
         catch (error) { return json(res, 200, { ok: false, message: error instanceof Error ? error.message : 'Connection failed.' }); }
       }
       if (action === 'connector-check' && req.method === 'POST') {
@@ -747,7 +749,7 @@ const server = createServer(async (req, res) => {
         if (tested.secretRef && !secrets.has(tested.secretRef)) return json(res, 200, { status: 'missing_credentials', error: `Add secret ${tested.secretRef}.`, tools: [] });
         try {
           ensureProfileDirs(id);
-          const result = process.env.OPEN_HARNESS_MOCK === '1' ? { status: 'connected', tools: [{ name: 'lookup', description: 'Mock connected tool' }] } : profile.computer.machineId === 'local' ? await runtimeProbe(ensureContainer(id, root, profile.computer, teams.activeTeamIds(id), () => store.agentBusy(id)), { action: 'mcp', command: tested.command, args: tested.args, env: tested.secretRef ? { [tested.secretRef]: secrets.environment()[tested.secretRef] } : {} }) : await runnerProbe(profile, 'probe-runtime', { action: 'mcp', command: tested.command, args: tested.args, env: tested.secretRef ? { [tested.secretRef]: secrets.environment()[tested.secretRef] } : {} });
+          const result = process.env.OPEN_HARNESS_MOCK === '1' ? { status: 'connected', tools: [{ name: 'lookup', description: 'Mock connected tool' }] } : profile.computer.machineId === 'local' ? await runtimeProbe(ensureContainer(id, root, profile.computer, teams.activeTeamIds(id), () => store.agentBusy(id)), { action: 'mcp', command: tested.command, args: tested.args, env: tested.secretRef ? { [tested.secretRef]: secrets.environment()[tested.secretRef] } : {} }) : await runnerProbe(profile, 'probe-runtime', { action: 'mcp', command: tested.command, args: tested.args, env: tested.secretRef ? { [tested.secretRef]: '' } : {} }, [tested.secretRef].filter(Boolean));
           const tools = (result.tools as Array<{ name: string; description: string }>).map(t => ({ id: `mcp_${tested.name}_${t.name}`, name: t.name, description: t.description, group: 'mcp', available: true }));
           const prior = store.db.prepare('SELECT json FROM tool_catalogs WHERE agent_id=?').get(id) as { json: string } | undefined;
           const catalog: ToolCatalog = prior ? JSON.parse(prior.json) : { source: 'runtime', tools: [] };
