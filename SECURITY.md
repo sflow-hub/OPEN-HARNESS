@@ -14,7 +14,7 @@ The dashboard bootstrap token (served from `/v1/bootstrap`) is the clearest expr
 
 **Direct computer access**: runs Hermes directly under the runner's OS account, with no container boundary at all. This is an explicit, opt-in trade of isolation for host-native capability (screen, accessibility APIs, an existing desktop session). Anything reachable by the OS account running the runner is reachable by the agent. Treat a runner configured this way as fully trusted, equivalent to giving the agent a shell as that user.
 
-**The self-hosted Docker Compose stack** (`compose.yaml`) runs a `docker:*-dind` sidecar with `privileged: true` and no TLS (`DOCKER_TLS_CERTDIR: ""`), reachable only from the `open-harness` coordinator container over the compose-internal network. That coordinator container is therefore equivalent to root on the host it runs on. Do not add other services to that compose network, and do not expose the `docker` service's port beyond it.
+**The self-hosted Docker Compose stack** (`compose.yaml`) runs a `docker:*-dind` sidecar with `privileged: true` and no TLS (`DOCKER_TLS_CERTDIR: ""`), listening only on a Unix socket in the `harness-docker-socket` volume, which only the `open-harness` coordinator container mounts. It has no TCP listener, so agent containers inside the engine cannot reach its API. That coordinator container is therefore equivalent to root on the host it runs on. Do not mount the `harness-docker-socket` volume into any other service, and do not add a TCP `--host` to the `docker` service.
 
 ## Operator controls and audit
 
