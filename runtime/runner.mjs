@@ -4214,6 +4214,14 @@ function writeFd(anchor, rel, bytes2, mode, exclusive = false) {
     }
   });
 }
+function unlinkFd(anchor, rel) {
+  withParent(anchor, rel, (parentFd, leaf) => {
+    const st = lstatSync(procPath(parentFd, leaf));
+    if (st.isSymbolicLink()) throw new SafeFsError("symlink", "Refusing to delete a symbolic link.");
+    if (!st.isFile()) throw new SafeFsError("not-regular", "Only regular files can be deleted here.");
+    unlinkSync(procPath(parentFd, leaf));
+  });
+}
 function listFd(anchor, rel, max) {
   const parts = components(rel);
   const fds = [];
@@ -4350,6 +4358,13 @@ function writeFallback(anchor, rel, bytes2, mode, exclusive = false) {
     closeQuietly(fd);
   }
 }
+function unlinkFallback(anchor, rel) {
+  const target = containedPath(anchor, rel, true), st = lstatSync(target, { throwIfNoEntry: false });
+  if (!st) throw new SafeFsError("not-found", "No such file.");
+  if (st.isSymbolicLink()) throw new SafeFsError("symlink", "Refusing to delete a symbolic link.");
+  if (!st.isFile()) throw new SafeFsError("not-regular", "Only regular files can be deleted here.");
+  unlinkSync(target);
+}
 function listFallback(anchor, rel, max) {
   const dir = containedPath(anchor, rel), out = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -4413,6 +4428,16 @@ function writeInside(anchor, rel, data, opts) {
   try {
     if (mode === "fd-relative") writeFd(anchor, rel, bytes2, opts.mode ?? 384, opts.exclusive);
     else writeFallback(anchor, rel, bytes2, opts.mode ?? 384, opts.exclusive);
+  } catch (error) {
+    throw remap(error);
+  }
+}
+function unlinkInside(anchor, rel) {
+  assertTrustedAnchor(anchor);
+  const mode = requireMode();
+  try {
+    if (mode === "fd-relative") unlinkFd(anchor, rel);
+    else unlinkFallback(anchor, rel);
   } catch (error) {
     throw remap(error);
   }
@@ -5653,6 +5678,27 @@ function writeManagedFiles(stateRoot2, files) {
     rmSync4(staging, { recursive: true, force: true });
   }
 }
+function snapshotManagedFiles(stateRoot2, files) {
+  return files.map((file) => {
+    try {
+      return { ...file, prior: readInside(stateRoot2, file.name, { maxBytes: 1e8 }) };
+    } catch (error) {
+      if (error instanceof SafeFsError && error.code === "not-found") return { ...file, prior: null };
+      throw error;
+    }
+  });
+}
+function restoreManagedFiles(stateRoot2, snapshot) {
+  for (const file of snapshot) if (!file.prior) {
+    try {
+      unlinkInside(stateRoot2, file.name);
+    } catch (error) {
+      if (!(error instanceof SafeFsError) || error.code !== "not-found") throw error;
+    }
+  }
+  const previous = snapshot.filter((file) => file.prior).map((file) => ({ name: file.name, target: file.target, data: Buffer.from(file.prior) }));
+  if (previous.length) writeManagedFiles(stateRoot2, previous);
+}
 function transferComputer(computer) {
   assertSandboxedComputer(computer);
   if (computer.browserSessionTeamId) throw new Error("Leave shared browser access before moving this agent. Team browser accounts are never copied into individual transfers.");
@@ -5695,7 +5741,7 @@ async function exportAgentTransfer(stateRoot2, agentId, computer) {
   if (Buffer.byteLength(JSON.stringify(bundle)) > AGENT_TRANSFER_CLEAR_LIMIT) throw new Error("The saved browser transfer is too large. Source data was preserved.");
   return bundle;
 }
-async function importAgentTransfer(stateRoot2, agentId, bundle, computer) {
+async function importAgentTransfer(stateRoot2, agentId, bundle, computer, ready) {
   const target = transferComputer(computer), validated = validateBundle(stateRoot2, agentId, bundle);
   let browser = validated.browser;
   if (!browser) {
@@ -5703,8 +5749,28 @@ async function importAgentTransfer(stateRoot2, agentId, bundle, computer) {
     if (legacy.length) browser = legacy.filter((file) => !file.path.replaceAll("\\", "/").split("/").some((part) => volatileBrowser.has(part))).map((file) => ({ path: file.path.replaceAll("\\", "/").slice(legacyPrefix.length), data: Buffer.from(file.data, "base64") }));
   }
   await stopped(stateRoot2, agentId, target);
+  const managed = browser ? validated.files.filter((file) => !relative2(safeWorkspacePath(stateRoot2, `agents/${agentId}`), file.target).replaceAll("\\", "/").startsWith(legacyPrefix)) : validated.files;
+  const snapshot = snapshotManagedFiles(stateRoot2, managed);
+  let checking = false;
+  const stopForRollback = async (error) => {
+    if (!checking) return;
+    try {
+      await stopped(stateRoot2, agentId, target);
+    } catch {
+      if (error instanceof Error) error.message += " The destination computer could not be confirmed stopped, so the imported data was left in place.";
+      throw error;
+    }
+  };
   if (!browser) {
-    writeManagedFiles(stateRoot2, validated.files);
+    try {
+      writeManagedFiles(stateRoot2, managed);
+      checking = true;
+      await ready?.();
+    } catch (error) {
+      await stopForRollback(error);
+      restoreManagedFiles(stateRoot2, snapshot);
+      throw error;
+    }
     return { checksum: validated.checksum, files: bundle.files.length };
   }
   const paths2 = desktopResourcePaths(agentId, stateRoot2, target), temporary = safeWorkspacePath(stateRoot2, `computers/${paths2.key}/transfer-${randomUUID5()}`), backup = safeWorkspacePath(stateRoot2, `computers/${paths2.key}/before-transfer-${randomUUID5()}`);
@@ -5718,7 +5784,7 @@ async function importAgentTransfer(stateRoot2, agentId, bundle, computer) {
       mkdirSync3(dirname4(path2), { recursive: true, mode: 448 });
       writeFileSync4(path2, file.data, { mode: 384, flag: "wx" });
     }
-    writeManagedFiles(stateRoot2, validated.files.filter((file) => !relative2(safeWorkspacePath(stateRoot2, `agents/${agentId}`), file.target).replaceAll("\\", "/").startsWith(legacyPrefix)));
+    writeManagedFiles(stateRoot2, managed);
     safeWorkspacePath(stateRoot2, relative2(stateRoot2, paths2.browser));
     mkdirSync3(dirname4(paths2.browser), { recursive: true, mode: 448 });
     atomicWorkspaceWrite(paths2.migration, JSON.stringify({ version: 0, resourceKey: paths2.key, source: "agent-transfer-incomplete", backup: existsSync4(paths2.browser) ? relative2(stateRoot2, backup) : null, staged: relative2(stateRoot2, temporary), previousMigration: oldMigration ? JSON.parse(oldMigration.toString("utf8")) : null }));
@@ -5730,11 +5796,15 @@ async function importAgentTransfer(stateRoot2, agentId, bundle, computer) {
     renameSync3(temporary, paths2.browser);
     replaced = true;
     atomicWorkspaceWrite(paths2.migration, JSON.stringify({ version: 2, resourceKey: paths2.key, source: "agent-transfer", archive: oldMigration ? JSON.parse(oldMigration.toString("utf8")).archive || null : null, backup: preserved ? relative2(stateRoot2, backup) : null, migratedAt: (/* @__PURE__ */ new Date()).toISOString() }));
+    checking = true;
+    await ready?.();
   } catch (error) {
+    await stopForRollback(error);
     if (replaced) rmSync4(paths2.browser, { recursive: true, force: true });
     if (preserved) renameSync3(backup, paths2.browser);
     if (oldMigration) atomicWorkspaceWrite(paths2.migration, oldMigration);
     else rmSync4(paths2.migration, { force: true });
+    restoreManagedFiles(stateRoot2, snapshot);
     throw error;
   } finally {
     rmSync4(temporary, { recursive: true, force: true });
@@ -7522,12 +7592,12 @@ async function control(command2) {
       if (!profile || profile.id !== command2.agentId || profile.computer.machineId !== credentials.machineId || binding.destinationMachineId !== credentials.machineId) throw new Error("The destination computer profile does not match this runner.");
       if (profile) validateComputerTarget(profile, await capabilities(), Array.isArray(command2.payload.requiredSecrets) ? command2.payload.requiredSecrets.map(String) : [], (name) => runnerSecrets.has(name) || Boolean(process.env[name]));
       const bundle = await openAgentTransfer(command2.payload.sealedTransfer, binding, credentials.encryptionPrivateKey);
-      const imported = await importAgentTransfer(stateRoot, command2.agentId, bundle, profile.computer);
-      if (profile?.computer.desktop !== "none" && profile) {
+      const ready = profile.computer.desktop !== "none" ? async () => {
         const check = { action: "computer", desktop: profile.computer.desktop };
         const result = await runtimeProbe(await ensureDesktopContainerAsync(profile.id, stateRoot, profile.computer), check);
         if (!result.ok) throw new Error(String(result.message || "Desktop control is not ready on the destination computer."));
-      }
+      } : void 0;
+      const imported = await importAgentTransfer(stateRoot, command2.agentId, bundle, profile.computer, ready);
       await finish(command2, { ...imported, validated: true });
       return;
     }

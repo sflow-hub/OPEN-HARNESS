@@ -98,3 +98,37 @@ const {importAgentTransfer}=await import(process.argv[1]); await importAgentTran
   assert.equal(readFileSync(join(destination, recovery.staged, 'Default/Cookies'), 'utf8'), 'new-cookie-fixture');
   assert.equal(readFileSync(join(sourcePaths.browser, 'Default/Cookies'), 'utf8'), 'new-cookie-fixture');
 });
+
+test('a failed destination readiness check restores the previous managed files and browser profile', async t => {
+  const { source, destination } = fixture(t), target = { ...computer, machineId: 'destination-runner' }, sourcePaths = desktopResourcePaths('atlas', source, computer), destinationPaths = desktopResourcePaths('atlas', destination, target);
+  write(join(source, 'agents/atlas/private/report.md'), 'new report'); write(join(source, 'agents/atlas/private/only-new.md'), 'new only'); write(join(sourcePaths.browser, 'Default/Cookies'), 'new-cookie');
+  write(join(destination, 'agents/atlas/private/report.md'), 'previous report'); write(join(destinationPaths.browser, 'Default/Cookies'), 'previous-cookie');
+  const bundle = await exportAgentTransfer(source, 'atlas', computer);
+  let checked = false;
+  await assert.rejects(importAgentTransfer(destination, 'atlas', bundle, target, async () => {
+    checked = true;
+    assert.equal(readFileSync(join(destination, 'agents/atlas/private/report.md'), 'utf8'), 'new report');
+    assert.equal(readFileSync(join(destinationPaths.browser, 'Default/Cookies'), 'utf8'), 'new-cookie');
+    throw new Error('Desktop control is not ready.');
+  }), /Desktop control is not ready/);
+  assert.equal(checked, true);
+  assert.equal(readFileSync(join(destination, 'agents/atlas/private/report.md'), 'utf8'), 'previous report');
+  assert.equal(existsSync(join(destination, 'agents/atlas/private/only-new.md')), false);
+  assert.equal(readFileSync(join(destinationPaths.browser, 'Default/Cookies'), 'utf8'), 'previous-cookie');
+  assert.equal(existsSync(destinationPaths.migration), false);
+  assert.deepEqual(readdirSync(dirname(destinationPaths.browser)).filter(name => /^(before-)?transfer-/.test(name)), []);
+  // A later attempt whose check passes imports normally.
+  const restored = await importAgentTransfer(destination, 'atlas', bundle, target, async () => {});
+  assert.equal(restored.checksum, bundle.checksum);
+  assert.equal(readFileSync(join(destination, 'agents/atlas/private/only-new.md'), 'utf8'), 'new only');
+  assert.equal(readFileSync(join(destinationPaths.browser, 'Default/Cookies'), 'utf8'), 'new-cookie');
+});
+
+test('a failed readiness check also restores an import without browser data', async t => {
+  const { destination } = fixture(t), target = { ...computer, machineId: 'destination-runner' };
+  write(join(destination, 'agents/atlas/profile/MEMORY.md'), 'previous memory');
+  const bundle = checksum({ files: [file('profile/MEMORY.md', 'new memory'), file('private/new.md', 'new')], checksum: '' });
+  await assert.rejects(importAgentTransfer(destination, 'atlas', bundle, target, async () => { throw new Error('not ready'); }), /not ready/);
+  assert.equal(readFileSync(join(destination, 'agents/atlas/profile/MEMORY.md'), 'utf8'), 'previous memory');
+  assert.equal(existsSync(join(destination, 'agents/atlas/private/new.md')), false);
+});

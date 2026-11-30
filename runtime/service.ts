@@ -586,12 +586,13 @@ async function performTransfer(transfer: { id: string; agentId: string; sourceMa
     let result: { checksum: string; validated?: boolean };
     if (transfer.destinationMachineId === 'local') {
       if (pending) validateComputerTarget(pending, machines.get('local').capabilities, requiredSecrets, name => secrets.has(name) || Boolean(process.env[name]));
-      result = { ...await importAgentTransfer(root, transfer.agentId, await openAgentTransfer(sealedTransfer,binding,localKey!.privateKey),transfer.pendingProfile.computer), validated: true };
-      if (pending?.computer.desktop !== 'none' && pending && process.env.OPEN_HARNESS_MOCK !== '1') {
+      // The desktop check runs inside the import, so a failure restores this computer's previous data.
+      const ready = pending?.computer.desktop !== 'none' && pending && process.env.OPEN_HARNESS_MOCK !== '1' ? async () => {
         const check = { action: 'computer', desktop: pending.computer.desktop };
         const tested = await runtimeProbe(await ensureDesktopContainerAsync(pending.id, root, pending.computer), check);
         if (!tested.ok) throw new Error(String(tested.message || 'Desktop control is not ready on this computer.'));
-      }
+      } : undefined;
+      result = { ...await importAgentTransfer(root, transfer.agentId, await openAgentTransfer(sealedTransfer,binding,localKey!.privateKey),transfer.pendingProfile.computer,ready), validated: true };
     } else { machines.canAssign(transfer.destinationMachineId,transfer.agentId);result = await waitRunnerCommand(machines.enqueue(transfer.destinationMachineId, transfer.agentId, 'import-agent', { ...binding, sealedTransfer, profile: pending, requiredSecrets }).id) as { checksum: string; validated?: boolean }; }
     machines.setTransfer(transfer.id, 'verifying', 'Verifying transferred files.'); if (result.checksum !== sealedTransfer.checksum) throw new Error('Destination checksum does not match the source.');
     if (transfer.pendingProfile) { profiles.applyTransferredProfile(transfer.pendingProfile); machines.reserve(transfer.sourceMachineId, transfer.agentId, false); machines.reserve(transfer.destinationMachineId, transfer.agentId, transfer.pendingProfile.computer.reserveMachine); }
