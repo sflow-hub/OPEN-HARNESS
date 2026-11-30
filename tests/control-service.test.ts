@@ -663,3 +663,26 @@ test('a runner can post a full-size export completion, and oversize bodies get 4
     assert.equal(tooLarge.status, 413);
   } finally { store.db.close(); }
 });
+
+test('an expired clarify, secret or sudo request returns the run from waiting_input to running', async () => {
+  const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Expiring input', platform: 'linux' }) });
+  const paired = await request('/v1/runner/pair', { method: 'POST', body: JSON.stringify({ code: pairing.code }) });
+  const headers = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId };
+  const store = new Store(join(stateDir, 'state.db'));
+  try {
+    for (const kind of ['clarify', 'secret', 'sudo']) {
+      const id = crypto.randomUUID(), commandId = crypto.randomUUID(), stamp = new Date().toISOString();
+      store.createRun({ id, agent_id: 'expiring-input', conversation_id: 'expiring-input', prompt: '', state: 'running', session_id: null, parent_run_id: null, depth: 0, created_at: stamp, updated_at: stamp, result: null, error: null });
+      store.db.prepare('INSERT INTO runner_commands VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)').run(commandId, paired.machineId, 'expiring-input', 'run', JSON.stringify({ runId: id }), 'leased', stamp);
+      const post = (type: string) => request(`/v1/runner/commands/${commandId}/events`, { method: 'POST', headers, body: JSON.stringify({ runId: id, eventId: crypto.randomUUID(), event: { type, payload: { request_id: 'r1' } } }) });
+      await post(`${kind}.request`);
+      assert.equal(store.getRun(id)?.state, 'waiting_input');
+      await post(`${kind}.expire`);
+      assert.equal(store.getRun(id)?.state, 'running');
+      assert.equal(store.events(id, 0).at(-1)?.type, `${kind}.expire`);
+      store.setRun(id, { state: 'completed' });
+      await post(`${kind}.expire`);
+      assert.equal(store.getRun(id)?.state, 'completed');
+    }
+  } finally { store.db.close(); }
+});

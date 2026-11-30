@@ -296,6 +296,12 @@ function mapHermesEvent(run: RunRow, value: any) {
     event(run.id, "approval.request", { ...payload, approvalId });
   } else if (type === "clarify.request" || type === "secret.request" || type === "sudo.request") {
     store.setRun(run.id, { state: "waiting_input" }); event(run.id, type, payload);
+  } else if (type === "clarify.expire" || type === "secret.expire" || type === "sudo.expire") {
+    // Nothing here can answer these requests yet. Hermes stops waiting after its own timeout
+    // (300 s by default), emits <kind>.expire and carries on without an answer, so the run
+    // must leave waiting_input then; it used to stay there until the turn ended.
+    if (store.getRun(run.id)?.state === "waiting_input") store.setRun(run.id, { state: "running" });
+    event(run.id, type, payload);
   } else {
     if (type === 'message.delta') tasks.appendOutput(run.id, String(payload?.text || ''));
     event(run.id, type, payload);
