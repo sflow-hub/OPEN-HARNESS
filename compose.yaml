@@ -11,7 +11,8 @@ services:
     # host.docker.internal, handing every agent the unauthenticated Docker API. The command
     # starts with dockerd on purpose: given only flags, the docker:dind entrypoint prepends
     # its defaults, which include --host=tcp://0.0.0.0:2375 when TLS is off.
-    command: ["dockerd", "--host=unix:///run/harness-docker/docker.sock"]
+    # --group=1000 lets the coordinator, which runs as uid/gid 1000, use the socket.
+    command: ["dockerd", "--host=unix:///run/harness-docker/docker.sock", "--group=1000"]
     volumes:
       - harness-docker:/var/lib/docker
       - harness-docker-socket:/run/harness-docker

@@ -73,6 +73,8 @@ docker compose ps
 
 Database migrations run when the coordinator starts. Existing SQLite state, credentials, profiles, and the private container engine remain in named volumes.
 
+The coordinator container runs as the non-root `node` user (uid/gid 1000). A `harness-data` volume created by an earlier release is owned by root; after updating, give it to that user once with `docker compose run --rm --no-deps --user root --cap-add CHOWN open-harness chown -R 1000:1000 /data`.
+
 To roll back, stop the stack and restore the backup taken before the update into empty volumes, then start the previous release. Do not run older code against a state volume that has already been opened by a newer release.
 
 ## Backup and restore

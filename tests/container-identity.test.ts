@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DEFAULT_COMPUTER } from '../lib/agent-profile';
-import { agentMountDirs, containerNameFor, containerSignature } from '../runtime/hermes';
+import { agentMountDirs, containerNameFor, containerSignature, containerUser } from '../runtime/hermes';
 
 const prefix = 'a'.repeat(48);
 const ids = [prefix + 'b'.repeat(32), prefix + 'c'.repeat(32)];
@@ -42,4 +42,16 @@ test('container signatures bind the full long agent ID', () => {
   assert.notEqual(signature(ids[0]), signature(ids[1]));
   assert.equal(signature(ids[0]), signature(ids[0]));
   assert.notEqual(signature(ids[0]), containerSignature(DEFAULT_COMPUTER, 'image', '/state'));
+});
+
+test('agent containers run as the coordinator uid, including root, and fall back to 1000 only without getuid', () => {
+  assert.equal(containerUser({ uid: 0, gid: 0 }), '0:0');
+  assert.equal(containerUser({ uid: 1001, gid: 1002 }), '1001:1002');
+  assert.equal(containerUser({}), '1000:1000');
+});
+
+test('a root uid enters the container signature so containers started as 1000 are rebuilt', () => {
+  const legacy = containerSignature(DEFAULT_COMPUTER, 'image', '/state');
+  assert.equal(containerSignature(DEFAULT_COMPUTER, 'image', '/state', [], '', ''), legacy);
+  assert.notEqual(containerSignature(DEFAULT_COMPUTER, 'image', '/state', [], '', '0:0'), legacy);
 });

@@ -398,7 +398,7 @@ function stateSharing(stateRoot2) {
       "run",
       "--rm",
       "--user",
-      `${process.getuid?.() ?? 1e3}:${process.getgid?.() ?? 1e3}`,
+      containerUser(),
       "-v",
       `${dir}:/probe:ro`,
       HERMES_IMAGE,
@@ -412,8 +412,8 @@ function stateSharing(stateRoot2) {
   sharingCache = { root, value };
   return value;
 }
-function containerSignature(selected, imageId, stateRoot2 = "", teamIds = [], agentId = "") {
-  return createHash("sha256").update(JSON.stringify({ access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...(selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}, ...teamIds.length ? { teamIds: safeTeamIds(teamIds) } : {}, imageId, stateRoot: stateRoot2 && resolve(stateRoot2), ...agentId.length > 48 ? { agentId } : {} })).digest("hex").slice(0, 24);
+function containerSignature(selected, imageId, stateRoot2 = "", teamIds = [], agentId = "", user = "") {
+  return createHash("sha256").update(JSON.stringify({ access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...(selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}, ...teamIds.length ? { teamIds: safeTeamIds(teamIds) } : {}, imageId, stateRoot: stateRoot2 && resolve(stateRoot2), ...agentId.length > 48 ? { agentId } : {}, ...user ? { user } : {} })).digest("hex").slice(0, 24);
 }
 var imageIdCache = null;
 function currentImageId() {
@@ -433,6 +433,12 @@ function containerNameFor(agentId) {
   const suffix = agentId.length <= 48 ? agentId : `${agentId.slice(0, 39)}-${createHash("sha256").update(agentId).digest("hex").slice(0, 8)}`;
   return `open-harness-${suffix}`;
 }
+function containerUser(ids = { uid: process.getuid?.(), gid: process.getgid?.() }) {
+  return `${ids.uid ?? 1e3}:${ids.gid ?? 1e3}`;
+}
+function signatureUser(user = containerUser()) {
+  return user.split(":").includes("0") ? user : "";
+}
 function agentMountDirs(stateRoot2, agentId) {
   const root = join2(stateRoot2, "agents", agentId);
   return { profile: join2(root, "profile"), privateDir: join2(root, "private"), managed: join2(root, "managed") };
@@ -446,7 +452,7 @@ function ensureContainer(agentId, stateRoot2, computer, teamIds = [], isBusy = (
   if (contract !== "current") throw new Error(contract === "missing" ? FIRST_SETUP_MESSAGE : STALE_IMAGE_MESSAGE);
   const name = containerNameFor(agentId);
   const selected = computer || { machineId: "local", access: "private", folders: [], desktop: "none", reserveMachine: false, network: DEFAULT_NETWORK, resources: { cpu: 2, memoryMb: 4096, concurrency: 4 } };
-  const signature = containerSignature(selected, currentImageId(), stateRoot2, teamIds, agentId);
+  const signature = containerSignature(selected, currentImageId(), stateRoot2, teamIds, agentId, signatureUser());
   const inspect = spawnSync2("docker", ["inspect", "-f", '{{.State.Running}} {{index .Config.Labels "open-harness.config"}}', name], { encoding: "utf8", timeout: 1e4 });
   if (inspect.status === 0) {
     const [running, currentSignature] = inspect.stdout.trim().split(/\s+/);
@@ -492,7 +498,7 @@ function ensureContainer(agentId, stateRoot2, computer, teamIds = [], isBusy = (
     "--add-host",
     "host.docker.internal:host-gateway",
     "--user",
-    `${process.getuid?.() || 1e3}:${process.getgid?.() || 1e3}`,
+    containerUser(),
     "-e",
     "HOME=/workspace/private",
     ...selected.desktop === "virtual" ? ["-e", "DISPLAY=:99", "-e", "OPEN_HARNESS_VIRTUAL_DESKTOP=1"] : [],

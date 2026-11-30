@@ -16,5 +16,11 @@ COPY --from=builder /source/runtime/hermes ./runtime/hermes
 COPY --from=builder /source/runtime/installers ./runtime/installers
 COPY --from=builder /source/desktop/supervisor.mjs ./supervisor.mjs
 ENV OPEN_HARNESS_STATE_DIR=/data OPEN_HARNESS_INTERNAL_CONTROL_URL=http://127.0.0.1:4317
+# Run as the image's non-root node user (uid/gid 1000). Agent containers inherit this
+# uid, so they can read the 0600 files the coordinator writes. A fresh harness-data
+# volume takes /data's ownership from the image; the docker service grants gid 1000
+# its socket (compose.yaml).
+RUN mkdir -p /data && chown -R node:node /data /opt/open-harness
+USER node
 EXPOSE 3000
 CMD ["node", "/opt/open-harness/supervisor.mjs"]

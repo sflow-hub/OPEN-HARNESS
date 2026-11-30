@@ -243,7 +243,7 @@ export function stateSharing(stateRoot: string): SharingProbe {
     const token = randomUUID();
     // 0o644 so the container user can read it whether or not it shares our uid.
     writeFileSync(join(dir, 'canary'), token, { mode: 0o644 });
-    const result = spawnSync("docker", ["run", "--rm", "--user", `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
+    const result = spawnSync("docker", ["run", "--rm", "--user", containerUser(),
       "-v", `${dir}:/probe:ro`, HERMES_IMAGE, "cat", "/probe/canary"], { encoding: "utf8", timeout: 60_000 });
     value = result.stdout.trim() === token
       ? { ok: true, detail: 'Docker can read the Open Harness data folder.' }
@@ -263,9 +263,9 @@ export function stateSharing(stateRoot: string): SharingProbe {
 // documents as a supported operation -- the old container was reused with its mounts still
 // pointing at the previous path, Docker recreated that path empty, and every run died with
 // "Hermes gateway exited during startup" and a log line blaming the image.
-export function containerSignature(selected: ComputerConfig, imageId: string, stateRoot = '', teamIds: string[] = [], agentId = '') {
+export function containerSignature(selected: ComputerConfig, imageId: string, stateRoot = '', teamIds: string[] = [], agentId = '', user = '') {
   // Omit the default policy so upgrades preserve existing open containers.
-  return createHash('sha256').update(JSON.stringify({ access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...((selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}), ...(teamIds.length ? { teamIds: safeTeamIds(teamIds) } : {}), imageId, stateRoot: stateRoot && resolve(stateRoot), ...(agentId.length > 48 ? { agentId } : {}) })).digest('hex').slice(0, 24);
+  return createHash('sha256').update(JSON.stringify({ access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...((selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}), ...(teamIds.length ? { teamIds: safeTeamIds(teamIds) } : {}), imageId, stateRoot: stateRoot && resolve(stateRoot), ...(agentId.length > 48 ? { agentId } : {}), ...(user ? { user } : {}) })).digest('hex').slice(0, 24);
 }
 // Short-lived so a rebuild from Settings takes effect without restarting the coordinator.
 let imageIdCache: { id: string; at: number } | null = null;
@@ -304,6 +304,18 @@ export function containerNameFor(agentId: string) {
   return `open-harness-${suffix}`;
 }
 
+// Agent containers run as the coordinator's own uid:gid so they can read the 0600 profile
+// and coordination files it writes. `||` here once mapped root's uid 0 to 1000, leaving a
+// root coordinator's files unreadable inside the container. 1000 is only for platforms
+// without getuid (Windows).
+export function containerUser(ids: { uid?: number; gid?: number } = { uid: process.getuid?.(), gid: process.getgid?.() }) {
+  return `${ids.uid ?? 1000}:${ids.gid ?? 1000}`;
+}
+// Only ids 0 changed meaning (they used to become 1000), so only those enter the container
+// signature: an existing container started under the old mapping is rebuilt, and every
+// other container keeps its legacy signature.
+function signatureUser(user = containerUser()) { return user.split(':').includes('0') ? user : ''; }
+
 export function agentMountDirs(stateRoot: string, agentId: string) {
   const root = join(stateRoot, 'agents', agentId);
   return { profile: join(root, 'profile'), privateDir: join(root, 'private'), managed: join(root, 'managed') };
@@ -320,7 +332,7 @@ export function ensureContainer(agentId: string, stateRoot: string, computer?: C
   if (contract !== 'current') throw new Error(contract === 'missing' ? FIRST_SETUP_MESSAGE : STALE_IMAGE_MESSAGE);
   const name = containerNameFor(agentId);
   const selected = computer || { machineId: 'local', access: 'private', folders: [], desktop: 'none', reserveMachine: false, network: DEFAULT_NETWORK, resources: { cpu: 2, memoryMb: 4096, concurrency: 4 } } as ComputerConfig;
-  const signature = containerSignature(selected, currentImageId(), stateRoot, teamIds, agentId);
+  const signature = containerSignature(selected, currentImageId(), stateRoot, teamIds, agentId, signatureUser());
   const inspect = spawnSync("docker", ["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"open-harness.config\"}}", name], { encoding: "utf8", timeout: 10_000 });
   if (inspect.status === 0) {
     const [running, currentSignature] = inspect.stdout.trim().split(/\s+/);
@@ -344,7 +356,7 @@ export function ensureContainer(agentId: string, stateRoot: string, computer?: C
   });
   const run = spawnSync("docker", ["run", "-d", "--name", name, "--restart", "unless-stopped", '--label', `open-harness.config=${signature}`, '--label', `${MANAGED_LABEL}=1`, "--security-opt", "no-new-privileges",
     "--cap-drop", "ALL", "--pids-limit", "512", "--memory", `${Math.round(selected.resources.memoryMb)}m`, "--cpus", String(selected.resources.cpu), "--add-host", "host.docker.internal:host-gateway",
-    "--user", `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`, "-e", "HOME=/workspace/private",
+    "--user", containerUser(), "-e", "HOME=/workspace/private",
     ...(selected.desktop === 'virtual' ? ['-e', 'DISPLAY=:99', '-e', 'OPEN_HARNESS_VIRTUAL_DESKTOP=1'] : []),
     "-v", `${managed}:/run/open-harness:ro`,
     "-v", `${profile}:/home/hermes/.hermes`, "-v", `${privateDir}:/workspace/private`, "-v", `${shared}:/workspace/shared`,
