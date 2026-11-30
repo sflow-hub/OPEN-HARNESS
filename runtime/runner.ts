@@ -74,10 +74,20 @@ if (!credentials.encryptionPrivateKey || !credentials.encryptionPublicKey) { con
 const savedTarget = new URL(credentials.coordinator), savedLoopback = ['localhost', '127.0.0.1', '::1'].includes(savedTarget.hostname); if (savedTarget.protocol !== 'https:' && !(savedTarget.protocol === 'http:' && savedLoopback)) throw new Error('The saved remote coordinator URL is not HTTPS. Pair this runner again using a secure URL.');
 if (args.has('once')) { console.log(`Paired ${credentials.machineId}.`); process.exit(0); }
 const headers = { Authorization: `Bearer ${credentials.token}`, 'X-Open-Harness-Machine': credentials.machineId, 'Content-Type': 'application/json' };
+// A 4xx the coordinator will give again on every retry (too large, unknown command, bad
+// input). Retrying it forever wedged the runner on one delivery. 401/403 keep retrying as
+// before, and 408/429 are transient.
+class PermanentDeliveryError extends Error {}
+const permanentStatus = (status: number) => status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status);
 async function request(path: string, init: RequestInit = {}, retry = false): Promise<any> {
   for (;;) {
-    try { const response = await fetch(credentials.coordinator + path, { ...init, headers: { ...headers, ...init.headers } }); const value = await response.json() as any; if (!response.ok) throw new Error(value.error || `Coordinator returned HTTP ${response.status}.`); return value; }
-    catch (error) { if (!retry) throw error; await new Promise(resolve => setTimeout(resolve, 2000)); }
+    try {
+      const response = await fetch(credentials.coordinator + path, { ...init, headers: { ...headers, ...init.headers } });
+      const value = await response.json().catch(error => { if (response.ok) throw error; return {}; }) as any;
+      if (!response.ok) { const message = value.error || `Coordinator returned HTTP ${response.status}.`; throw permanentStatus(response.status) ? new PermanentDeliveryError(message) : new Error(message); }
+      return value;
+    }
+    catch (error) { if (!retry || error instanceof PermanentDeliveryError) throw error; await new Promise(resolve => setTimeout(resolve, 2000)); }
   }
 }
 
@@ -85,10 +95,26 @@ const busyAgents = new Set<string>();
 const active = new Map<string, { gateway: HermesGateway; sessionId: string; commandId: string }>();
 const admittedCommands = new Set<string>();
 type SpoolRecord = { id: string; path: string; body: unknown };
-async function deliver(record: SpoolRecord) { const file = join(spool, `${record.id}.json`); if (!existsSync(file)) writeFileSync(file, JSON.stringify(record), { mode: 0o600 }); await request(record.path, { method: 'POST', body: JSON.stringify(record.body) }, true); if (existsSync(file)) unlinkSync(file); }
-async function flushSpool() { for (const name of readdirSync(spool).filter(name => name.endsWith('.json'))) { try { await deliver(JSON.parse(readFileSync(join(spool, name), 'utf8'))); } catch {} } }
-async function emit(command: RunnerCommand, event: any) { const eventId = crypto.randomUUID(); await deliver({ id: eventId, path: `/v1/runner/commands/${command.id}/events`, body: { eventId, runId: command.payload.runId, event } }); }
-async function finish(command: RunnerCommand, result?: unknown, error?: unknown) { await deliver({ id: `complete-${command.id}`, path: `/v1/runner/commands/${command.id}/complete`, body: error ? { error: error instanceof Error ? error.message : String(error) } : { result } }); }
+// A permanently rejected record leaves the spool too; a failed result then reaches the
+// coordinator as a small error completion from the command's catch.
+async function deliver(record: SpoolRecord) { const file = join(spool, `${record.id}.json`); if (!existsSync(file)) writeFileSync(file, JSON.stringify(record), { mode: 0o600 }); try { await request(record.path, { method: 'POST', body: JSON.stringify(record.body) }, true); } catch (error) { if (error instanceof PermanentDeliveryError && existsSync(file)) unlinkSync(file); throw error; } if (existsSync(file)) unlinkSync(file); }
+async function flushSpool() {
+  for (const name of readdirSync(spool).filter(name => name.endsWith('.json'))) {
+    let record: SpoolRecord | undefined;
+    try { record = JSON.parse(readFileSync(join(spool, name), 'utf8')) as SpoolRecord; await deliver(record); }
+    catch (error) {
+      // A replayed result the coordinator refuses still has to close its command.
+      if (record && error instanceof PermanentDeliveryError && record.path.endsWith('/complete') && !(record.body as { error?: unknown })?.error) await deliver({ ...record, body: { error: `The coordinator rejected this result: ${error.message}` } }).catch(() => {});
+    }
+  }
+}
+// Events are fire-and-forget (`void emit`): a permanently rejected one is dropped, never an
+// unhandled rejection that would stop the runner.
+async function emit(command: RunnerCommand, event: any) { const eventId = crypto.randomUUID(); try { await deliver({ id: eventId, path: `/v1/runner/commands/${command.id}/events`, body: { eventId, runId: command.payload.runId, event } }); } catch (error) { if (!(error instanceof PermanentDeliveryError)) throw error; console.error(`Coordinator rejected an event for ${command.id}: ${error.message}`); } }
+// A rejected result propagates to the command's catch, which reports it as an error; a
+// rejected error report is only logged, so the void-dispatched command cannot reject.
+async function finish(command: RunnerCommand, result?: unknown, error?: unknown) { try { await finishOnce(command, result, error); } catch (failure) { if (!(failure instanceof PermanentDeliveryError) || !error) throw failure; console.error(`Coordinator rejected the failure report for ${command.id}: ${failure.message}`); } }
+async function finishOnce(command: RunnerCommand, result?: unknown, error?: unknown) { await deliver({ id: `complete-${command.id}`, path: `/v1/runner/commands/${command.id}/complete`, body: error ? { error: error instanceof Error ? error.message : String(error) } : { result } }); }
 
 // Credentials arrive sealed to this runner's key and are held only for the life of the
 // command: they go into the agent's profile .env and are never written to runner state.

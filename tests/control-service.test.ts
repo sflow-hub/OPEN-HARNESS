@@ -645,3 +645,21 @@ test('revoking a computer ends the run active on it and frees its execution slot
   assert.ok((await request('/v1/health')).activeRuns <= activeBefore - 1, 'the revoked run no longer holds an execution slot');
   assert.equal((await fetch(`${base}/v1/runner/commands`, { headers: runnerHeaders })).status, 401);
 });
+
+test('a runner can post a full-size export completion, and oversize bodies get 413', async () => {
+  const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Large export', platform: 'linux' }) });
+  const paired = await request('/v1/runner/pair', { method: 'POST', body: JSON.stringify({ code: pairing.code }) });
+  const headers = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId, 'Content-Type': 'application/json' };
+  const store = new Store(join(stateDir, 'state.db'));
+  try {
+    const commandId = crypto.randomUUID(), stamp = new Date().toISOString();
+    store.db.prepare('INSERT INTO runner_commands VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)').run(commandId, paired.machineId, 'large-export', 'export-agent', JSON.stringify({}), 'leased', stamp);
+    // 19 MB raw is under the 20 MB export cap but ~25 MB once base64-encoded.
+    const data = Buffer.alloc(19_000_000, 7).toString('base64');
+    const completed = await fetch(`${base}/v1/runner/commands/${commandId}/complete`, { method: 'POST', headers, body: JSON.stringify({ result: { files: [{ path: 'private/big.bin', data, checksum: 'x' }], checksum: 'x' } }) });
+    assert.equal(completed.status, 200);
+    assert.equal((store.db.prepare('SELECT state FROM runner_commands WHERE id=?').get(commandId) as { state: string }).state, 'completed');
+    const tooLarge = await fetch(`${base}/v1/runner/commands/${commandId}/events`, { method: 'POST', headers, body: JSON.stringify({ pad: 'x'.repeat(5_000_001) }) });
+    assert.equal(tooLarge.status, 413);
+  } finally { store.db.close(); }
+});

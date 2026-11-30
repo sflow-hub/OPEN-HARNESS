@@ -25,7 +25,7 @@ const resolvingApprovals = new Set<string>();
 import { TeamError, TeamStore } from "./teams";
 import { COMPUTER_REVOKED, MachineError, Machines } from "./machines";
 import { encryptRunnerSecret } from "../lib/runner-crypto";
-import { exportAgentFiles, importAgentFiles, type TransferBundle } from './transfer-files';
+import { exportAgentFiles, importAgentFiles, MAX_TRANSFER_BYTES, type TransferBundle } from './transfer-files';
 import { safeFsMode, SafeFsError, safeFsErrorStatus, readInside, writeInside, unlinkInside, listInside, mkdirInside, rmrfInside, statInside } from './safe-fs';
 import { onboardingAction, onboardingStatus } from './readiness';
 import { APP_VERSION } from '../lib/version';
@@ -94,8 +94,21 @@ function allowedOrigin(origin?: string) { return origin && /^https?:\/\/(localho
 // because from the browser's point of view the request is same-origin. The one thing it
 // cannot forge is the Host header, which still carries the attacker's own name.
 function loopbackHost(host?: string) { return Boolean(host && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)); }
-async function body(req: IncomingMessage) {
-  let text = ""; for await (const chunk of req) { text += chunk; if (text.length > 5_000_000) throw new Error("Request too large."); }
+class RequestTooLargeError extends Error { status = 413; }
+const BODY_LIMIT = 5_000_000;
+// A runner's completion carries a whole export: base64 grows it by 4/3, plus generous room
+// for per-file paths and checksums (5 MB rejected every export above ~3.75 MB). A bundle
+// that still exceeds this gets a 413, which the runner reports as a failed transfer.
+const RUNNER_COMPLETION_LIMIT = Math.ceil(MAX_TRANSFER_BYTES * 4 / 3) + 36_000_000;
+async function body(req: IncomingMessage, limit = BODY_LIMIT) {
+  // Past the limit, keep reading (discarding) up to as much again before giving up, so the
+  // 413 normally reaches the client instead of a reset socket it would retry.
+  let text = "", over = 0;
+  for await (const chunk of req) {
+    if (over) { over += chunk.length; if (over > limit) break; continue; }
+    text += chunk; if (text.length > limit) { over = text.length - limit; text = ""; }
+  }
+  if (over) throw new RequestTooLargeError("Request too large.");
   return text ? JSON.parse(text) : {};
 }
 function authenticated(req: IncomingMessage) {
@@ -204,8 +217,18 @@ async function executeRemote(run: RunRow, snapshot: AgentProfile & { effectiveMo
   } finally { remoteActive.delete(run.id); }
 }
 
-async function waitRunnerCommand(commandId: string) {
-  for (;;) { const command = machines.command(commandId); if (!command) throw new Error('Transfer command disappeared.'); if (command.state === 'completed') return command.result; if (command.state === 'failed') throw new Error(String((command.result as { error?: string } | null)?.error || 'Runner transfer command failed.')); await new Promise(resolve => setTimeout(resolve, 500)); }
+// Bounded: an offline or wedged runner used to hold a transfer (and the agent's runs, edits
+// and deletion) forever. On the deadline the command is failed so a late runner cannot run it.
+const RUNNER_COMMAND_DEADLINE_MS = 30 * 60_000;
+async function waitRunnerCommand(commandId: string, deadlineMs = RUNNER_COMMAND_DEADLINE_MS) {
+  const deadline = Date.now() + deadlineMs;
+  for (;;) {
+    const command = machines.command(commandId); if (!command) throw new Error('Transfer command disappeared.'); if (command.state === 'completed') return command.result; if (command.state === 'failed') throw new Error(String((command.result as { error?: string } | null)?.error || 'Runner transfer command failed.'));
+    // A leased command on a computer that is still checking in is being worked on; failing it
+    // would let the runner finish (e.g. write an import) after the transfer was reported failed.
+    if (Date.now() >= deadline && (command.state === 'queued' || machines.get(command.machineId).status !== 'online')) { const error = `The computer did not finish this step within ${Math.round(deadlineMs / 60_000)} minutes. Check that it is online and try again.`; machines.finish(command.machineId, commandId, { error, timedOut: true }, true); throw new Error(error); }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
 }
 async function performTransfer(transfer: { id: string; agentId: string; sourceMachineId: string; destinationMachineId: string; pendingProfile?: AgentProfile }) {
   try {
@@ -504,7 +527,7 @@ const server = createServer(async (req, res) => {
     if (runner && req.method === 'GET' && url.pathname === '/v1/runner/commands') return json(res, 200, { commands: machines.poll(runner) });
     const runnerCommand = url.pathname.match(/^\/v1\/runner\/commands\/([^/]+)\/(events|complete)$/);
     if (runner && runnerCommand && req.method === 'POST') {
-      const input = await body(req), commandId = runnerCommand[1];
+      const input = await body(req, runnerCommand[2] === 'complete' ? RUNNER_COMPLETION_LIMIT : BODY_LIMIT), commandId = runnerCommand[1];
       if (runnerCommand[2] === 'complete') { const command = machines.command(commandId); machines.finish(runner, commandId, input.result || { error: input.error }, Boolean(input.error)); if (command?.agentId) void pump(); return json(res, 200, { ok: true }); }
       const eventId = String(input.eventId || ''); if (!eventId) return json(res, 400, { error: 'Event ID is required.' });
       const claimedRunId = String(input.runId || '');
@@ -966,7 +989,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/internal/schedule") { if (!internalAllowed(internalAgent, ROUTINE_TOOL, String(req.headers["x-open-harness-run"] || ""))) return json(res, 403, { error: "Scheduling is disabled for this run." }); return json(res, 201, saveRoutine(store.db, { ...await body(req), agentId: internalAgent }, new Date(), undefined, true)); }
     return json(res, 404, { error: "Not found." });
-  } catch (error) { return json(res, error instanceof SafeFsError ? safeFsErrorStatus(error.code) : error instanceof ConversationError || error instanceof ProfileError || error instanceof TaskError || error instanceof TeamError || error instanceof MachineError || error instanceof CredentialError ? error.status : 400, { error: error instanceof Error ? error.message : "Request failed." }); }
+  } catch (error) { return json(res, error instanceof SafeFsError ? safeFsErrorStatus(error.code) : error instanceof RequestTooLargeError ? error.status : error instanceof ConversationError || error instanceof ProfileError || error instanceof TaskError || error instanceof TeamError || error instanceof MachineError || error instanceof CredentialError ? error.status : 400, { error: error instanceof Error ? error.message : "Request failed." }); }
 });
 
 setInterval(() => {

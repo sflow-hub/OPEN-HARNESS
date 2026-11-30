@@ -6,6 +6,9 @@ import { listInside, mkdirInside, readInside, renameIntoInside, SafeFsError, sta
 export type TransferBundle = { files: Array<{ path: string; data: string; checksum: string }>; checksum: string };
 const allowedRoots = ['private', 'profile/MEMORY.md', 'profile/USER.md', 'profile/skills'];
 function digest(data: Buffer | string) { return createHash('sha256').update(data).digest('hex'); }
+// Raw bytes per export. A remote source posts the bundle base64-encoded in one JSON body,
+// so the coordinator sizes its runner completion limit from this (service.ts).
+export const MAX_TRANSFER_BYTES = 20_000_000;
 export function exportAgentFiles(stateRoot: string, agentId: string): TransferBundle {
   const agentRoot = resolve(stateRoot, 'agents', agentId), files: TransferBundle['files'] = []; let total = 0, entries = 0;
   const visit = (rel: string, depth: number) => {
@@ -20,7 +23,7 @@ export function exportAgentFiles(stateRoot: string, agentId: string): TransferBu
         return;
       }
       if (!stat.isFile) return;
-      const data = readInside(agentRoot, rel, { maxBytes: 20_000_000 - total }) as Buffer; total += data.length;
+      const data = readInside(agentRoot, rel, { maxBytes: MAX_TRANSFER_BYTES - total }) as Buffer; total += data.length;
       files.push({ path: rel, data: data.toString('base64'), checksum: digest(data) });
     } catch (error) {
       if (error instanceof SafeFsError) {

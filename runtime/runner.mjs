@@ -994,6 +994,7 @@ var allowedRoots = ["private", "profile/MEMORY.md", "profile/USER.md", "profile/
 function digest(data) {
   return createHash2("sha256").update(data).digest("hex");
 }
+var MAX_TRANSFER_BYTES = 2e7;
 function exportAgentFiles(stateRoot2, agentId) {
   const agentRoot = resolve3(stateRoot2, "agents", agentId), files = [];
   let total = 0, entries = 0;
@@ -1010,7 +1011,7 @@ function exportAgentFiles(stateRoot2, agentId) {
         return;
       }
       if (!stat.isFile) return;
-      const data = readInside(agentRoot, rel, { maxBytes: 2e7 - total });
+      const data = readInside(agentRoot, rel, { maxBytes: MAX_TRANSFER_BYTES - total });
       total += data.length;
       files.push({ path: rel, data: data.toString("base64"), checksum: digest(data) });
     } catch (error) {
@@ -1376,15 +1377,24 @@ if (args.has("once")) {
   process.exit(0);
 }
 var headers = { Authorization: `Bearer ${credentials.token}`, "X-Open-Harness-Machine": credentials.machineId, "Content-Type": "application/json" };
+var PermanentDeliveryError = class extends Error {
+};
+var permanentStatus = (status) => status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status);
 async function request(path, init = {}, retry = false) {
   for (; ; ) {
     try {
       const response = await fetch(credentials.coordinator + path, { ...init, headers: { ...headers, ...init.headers } });
-      const value = await response.json();
-      if (!response.ok) throw new Error(value.error || `Coordinator returned HTTP ${response.status}.`);
+      const value = await response.json().catch((error) => {
+        if (response.ok) throw error;
+        return {};
+      });
+      if (!response.ok) {
+        const message = value.error || `Coordinator returned HTTP ${response.status}.`;
+        throw permanentStatus(response.status) ? new PermanentDeliveryError(message) : new Error(message);
+      }
       return value;
     } catch (error) {
-      if (!retry) throw error;
+      if (!retry || error instanceof PermanentDeliveryError) throw error;
       await new Promise((resolve5) => setTimeout(resolve5, 2e3));
     }
   }
@@ -1395,22 +1405,44 @@ var admittedCommands = /* @__PURE__ */ new Set();
 async function deliver(record) {
   const file = join5(spool, `${record.id}.json`);
   if (!existsSync3(file)) writeFileSync6(file, JSON.stringify(record), { mode: 384 });
-  await request(record.path, { method: "POST", body: JSON.stringify(record.body) }, true);
+  try {
+    await request(record.path, { method: "POST", body: JSON.stringify(record.body) }, true);
+  } catch (error) {
+    if (error instanceof PermanentDeliveryError && existsSync3(file)) unlinkSync3(file);
+    throw error;
+  }
   if (existsSync3(file)) unlinkSync3(file);
 }
 async function flushSpool() {
   for (const name of readdirSync2(spool).filter((name2) => name2.endsWith(".json"))) {
+    let record;
     try {
-      await deliver(JSON.parse(readFileSync3(join5(spool, name), "utf8")));
-    } catch {
+      record = JSON.parse(readFileSync3(join5(spool, name), "utf8"));
+      await deliver(record);
+    } catch (error) {
+      if (record && error instanceof PermanentDeliveryError && record.path.endsWith("/complete") && !record.body?.error) await deliver({ ...record, body: { error: `The coordinator rejected this result: ${error.message}` } }).catch(() => {
+      });
     }
   }
 }
 async function emit(command3, event) {
   const eventId = crypto.randomUUID();
-  await deliver({ id: eventId, path: `/v1/runner/commands/${command3.id}/events`, body: { eventId, runId: command3.payload.runId, event } });
+  try {
+    await deliver({ id: eventId, path: `/v1/runner/commands/${command3.id}/events`, body: { eventId, runId: command3.payload.runId, event } });
+  } catch (error) {
+    if (!(error instanceof PermanentDeliveryError)) throw error;
+    console.error(`Coordinator rejected an event for ${command3.id}: ${error.message}`);
+  }
 }
 async function finish(command3, result, error) {
+  try {
+    await finishOnce(command3, result, error);
+  } catch (failure) {
+    if (!(failure instanceof PermanentDeliveryError) || !error) throw failure;
+    console.error(`Coordinator rejected the failure report for ${command3.id}: ${failure.message}`);
+  }
+}
+async function finishOnce(command3, result, error) {
   await deliver({ id: `complete-${command3.id}`, path: `/v1/runner/commands/${command3.id}/complete`, body: error ? { error: error instanceof Error ? error.message : String(error) } : { result } });
 }
 async function openDispatchedSecrets(sealed) {
