@@ -172,6 +172,18 @@ export class Machines {
   // runner could post approval or clarification events against an unrelated agent's run
   // and park it in waiting_approval indefinitely. A command carries exactly one run.
   receiveEvent(machineId: string, commandId: string, eventId: string, runId: string) { const command = this.command(commandId); if (!command || command.machineId !== machineId) throw new MachineError('Runner command not found.', 404); if (command.runId !== runId) throw new MachineError('This event does not belong to the run its command was issued for.', 403); const changed = this.db.prepare('INSERT OR IGNORE INTO runner_event_receipts VALUES(?,?,?)').run(commandId, eventId, now()); return Boolean(changed.changes); }
+  // Store's constructor marks runs that were active at shutdown as interrupted. Their queued
+  // commands would otherwise still be leased later and start work the coordinator no longer
+  // tracks or can stop. Stop commands are kept: a runner may still be executing the run.
+  failOrphanedQueued(isActive: (runId: string) => boolean) {
+    const rows = this.db.prepare("SELECT id, machine_id, kind FROM runner_commands WHERE state='queued'").all() as Array<{ id: string; machine_id: string; kind: string }>;
+    let failed = 0;
+    for (const row of rows) {
+      const runId = row.kind === 'stop' ? '' : this.command(row.id)?.runId;
+      if (runId && !isActive(runId)) { this.finish(row.machine_id, row.id, { error: 'The coordinator restarted before a runner accepted this command, and its run was interrupted.', interrupted: true }, true); failed++; }
+    }
+    return failed;
+  }
   poll(machineId: string) { const rows = this.db.prepare("SELECT * FROM runner_commands WHERE machine_id=? AND state='queued' ORDER BY created_at LIMIT 10").all(machineId) as CommandRow[]; const leased = now(); for (const row of rows) this.db.prepare("UPDATE runner_commands SET state='leased',leased_at=? WHERE id=? AND state='queued'").run(leased, row.id); return rows.map(row => ({ id: row.id, agentId: row.agent_id, kind: row.kind, payload: JSON.parse(row.payload_json), createdAt: row.created_at })); }
   finish(machineId: string, commandId: string, result: unknown, failed = false) { const existing = this.command(commandId); if (!existing || existing.machineId !== machineId) throw new MachineError('Runner command not found.', 404); if (['completed','failed'].includes(existing.state)) return { ok: true, duplicate: true }; this.db.prepare("UPDATE runner_commands SET state=?,finished_at=?,result_json=?,payload_json=? WHERE id=? AND machine_id=? AND state IN ('queued','leased')").run(failed ? 'failed' : 'completed', now(), JSON.stringify(result), this.spentPayload(commandId), commandId, machineId); return { ok: true }; }
   // A finished command keeps only what a later lookup needs. Nothing rereads the credential

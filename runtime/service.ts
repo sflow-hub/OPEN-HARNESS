@@ -65,6 +65,7 @@ const messaging = new Messaging(store, conversations, input => createRun(input))
 store.runListener = run => { tasks.syncRun(run); messaging.onRun(run); };
 tasks.reconcile();
 const machines = new Machines(store.db);
+machines.failOrphanedQueued(runId => ['queued', 'running', 'waiting_approval', 'waiting_input'].includes(store.getRun(runId)?.state || ''));
 const importedWorkspace = store.db.prepare("SELECT payload_json FROM migrations WHERE key='browser-v1'").get() as { payload_json: string } | undefined;
 const importedAgents = importedWorkspace ? JSON.parse(importedWorkspace.payload_json).agents || [] : [];
 for (const row of store.db.prepare("SELECT * FROM agents").all() as any[]) profiles.import({ ...row, description: "", tone: 0, memory: [], ...importedAgents.find((a: any) => a.id === row.id), config: JSON.parse(row.config_json) });
