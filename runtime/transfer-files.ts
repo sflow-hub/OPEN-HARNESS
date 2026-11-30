@@ -116,16 +116,34 @@ function writeManagedFiles(stateRoot: string, files: ReturnType<typeof validateB
 // The destination files an import replaces, read before anything is written, so a failed
 // write or a failed readiness check can put the destination back as it was.
 type ManagedSnapshot = Array<ReturnType<typeof validateBundle>['files'][number] & { prior: Buffer | null }>;
+const snapshotBytes = 100_000_000;
 function snapshotManagedFiles(stateRoot: string, files: ReturnType<typeof validateBundle>['files']): ManagedSnapshot {
+  let total = 0;
   return files.map(file => {
-    try { return { ...file, prior: readInside(stateRoot, file.name, { maxBytes: 100_000_000 }) as Buffer }; }
-    catch (error) { if (error instanceof SafeFsError && error.code === 'not-found') return { ...file, prior: null }; throw error; }
+    try {
+      const prior = readInside(stateRoot, file.name, { maxBytes: snapshotBytes - total }) as Buffer; total += prior.length;
+      return { ...file, prior };
+    } catch (error) {
+      if (error instanceof SafeFsError && error.code === 'not-found') return { ...file, prior: null };
+      if (error instanceof SafeFsError && error.code === 'too-large') throw new Error('The destination files this transfer would replace exceed 100 MB, so they could not be kept for rollback. Nothing was changed.');
+      throw error;
+    }
   });
 }
+// Best effort: each file is restored independently and failures are returned, not thrown,
+// so one stuck file does not stop the rest from being put back.
 function restoreManagedFiles(stateRoot: string, snapshot: ManagedSnapshot) {
-  for (const file of snapshot) if (!file.prior) { try { unlinkInside(stateRoot, file.name); } catch (error) { if (!(error instanceof SafeFsError) || error.code !== 'not-found') throw error; } }
-  const previous = snapshot.filter(file => file.prior).map(file => ({ name: file.name, target: file.target, data: Buffer.from(file.prior!) }));
-  if (previous.length) writeManagedFiles(stateRoot, previous);
+  const failures: string[] = [];
+  for (const file of snapshot) {
+    try {
+      if (file.prior) writeManagedFiles(stateRoot, [{ name: file.name, target: file.target, data: Buffer.from(file.prior) }]);
+      else unlinkInside(stateRoot, file.name);
+    } catch (error) { if (!(error instanceof SafeFsError && error.code === 'not-found')) failures.push(file.name); }
+  }
+  return failures;
+}
+function rollbackFailed(error: unknown, failures: string[]) {
+  if (failures.length && error instanceof Error) error.message += ` Some destination data could not be restored (${failures.slice(0, 5).join(', ')}${failures.length > 5 ? ', ...' : ''}).`;
 }
 export function importAgentFiles(stateRoot: string, agentId: string, bundle: TransferBundle) {
   if (bundle?.browser) throw new Error('This transfer contains a private browser. Import it through the stopped computer transfer API.');
@@ -187,7 +205,7 @@ export async function importAgentTransfer(stateRoot: string, agentId: string, bu
   };
   if (!browser) {
     try { writeManagedFiles(stateRoot, managed); checking = true; await ready?.(); }
-    catch (error) { await stopForRollback(error); restoreManagedFiles(stateRoot, snapshot); throw error; }
+    catch (error) { await stopForRollback(error); rollbackFailed(error, restoreManagedFiles(stateRoot, snapshot)); throw error; }
     return { checksum: validated.checksum, files: bundle.files.length };
   }
   const paths = desktopResourcePaths(agentId, stateRoot, target), temporary = safeWorkspacePath(stateRoot, `computers/${paths.key}/transfer-${randomUUID()}`), backup = safeWorkspacePath(stateRoot, `computers/${paths.key}/before-transfer-${randomUUID()}`);
@@ -207,10 +225,13 @@ export async function importAgentTransfer(stateRoot: string, agentId: string, bu
     checking = true; await ready?.();
   } catch (error) {
     await stopForRollback(error);
-    if (replaced) rmSync(paths.browser, { recursive: true, force: true });
-    if (preserved) renameSync(backup, paths.browser);
-    if (oldMigration) atomicWorkspaceWrite(paths.migration, oldMigration); else rmSync(paths.migration, { force: true });
-    restoreManagedFiles(stateRoot, snapshot);
+    const failures: string[] = [];
+    try {
+      if (replaced) rmSync(paths.browser, { recursive: true, force: true });
+      if (preserved) renameSync(backup, paths.browser);
+    } catch { failures.push('browser profile'); }
+    try { if (oldMigration) atomicWorkspaceWrite(paths.migration, oldMigration); else rmSync(paths.migration, { force: true }); } catch { failures.push('browser migration record'); }
+    rollbackFailed(error, [...failures, ...restoreManagedFiles(stateRoot, snapshot)]);
     throw error;
   } finally { rmSync(temporary, { recursive: true, force: true }); }
   return { checksum: validated.checksum, files: bundle.files.length, browserFiles: browser.length };

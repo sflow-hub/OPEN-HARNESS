@@ -5678,26 +5678,35 @@ function writeManagedFiles(stateRoot2, files) {
     rmSync4(staging, { recursive: true, force: true });
   }
 }
+var snapshotBytes = 1e8;
 function snapshotManagedFiles(stateRoot2, files) {
+  let total = 0;
   return files.map((file) => {
     try {
-      return { ...file, prior: readInside(stateRoot2, file.name, { maxBytes: 1e8 }) };
+      const prior = readInside(stateRoot2, file.name, { maxBytes: snapshotBytes - total });
+      total += prior.length;
+      return { ...file, prior };
     } catch (error) {
       if (error instanceof SafeFsError && error.code === "not-found") return { ...file, prior: null };
+      if (error instanceof SafeFsError && error.code === "too-large") throw new Error("The destination files this transfer would replace exceed 100 MB, so they could not be kept for rollback. Nothing was changed.");
       throw error;
     }
   });
 }
 function restoreManagedFiles(stateRoot2, snapshot) {
-  for (const file of snapshot) if (!file.prior) {
+  const failures = [];
+  for (const file of snapshot) {
     try {
-      unlinkInside(stateRoot2, file.name);
+      if (file.prior) writeManagedFiles(stateRoot2, [{ name: file.name, target: file.target, data: Buffer.from(file.prior) }]);
+      else unlinkInside(stateRoot2, file.name);
     } catch (error) {
-      if (!(error instanceof SafeFsError) || error.code !== "not-found") throw error;
+      if (!(error instanceof SafeFsError && error.code === "not-found")) failures.push(file.name);
     }
   }
-  const previous = snapshot.filter((file) => file.prior).map((file) => ({ name: file.name, target: file.target, data: Buffer.from(file.prior) }));
-  if (previous.length) writeManagedFiles(stateRoot2, previous);
+  return failures;
+}
+function rollbackFailed(error, failures) {
+  if (failures.length && error instanceof Error) error.message += ` Some destination data could not be restored (${failures.slice(0, 5).join(", ")}${failures.length > 5 ? ", ..." : ""}).`;
 }
 function transferComputer(computer) {
   assertSandboxedComputer(computer);
@@ -5768,7 +5777,7 @@ async function importAgentTransfer(stateRoot2, agentId, bundle, computer, ready)
       await ready?.();
     } catch (error) {
       await stopForRollback(error);
-      restoreManagedFiles(stateRoot2, snapshot);
+      rollbackFailed(error, restoreManagedFiles(stateRoot2, snapshot));
       throw error;
     }
     return { checksum: validated.checksum, files: bundle.files.length };
@@ -5800,11 +5809,20 @@ async function importAgentTransfer(stateRoot2, agentId, bundle, computer, ready)
     await ready?.();
   } catch (error) {
     await stopForRollback(error);
-    if (replaced) rmSync4(paths2.browser, { recursive: true, force: true });
-    if (preserved) renameSync3(backup, paths2.browser);
-    if (oldMigration) atomicWorkspaceWrite(paths2.migration, oldMigration);
-    else rmSync4(paths2.migration, { force: true });
-    restoreManagedFiles(stateRoot2, snapshot);
+    const failures = [];
+    try {
+      if (replaced) rmSync4(paths2.browser, { recursive: true, force: true });
+      if (preserved) renameSync3(backup, paths2.browser);
+    } catch {
+      failures.push("browser profile");
+    }
+    try {
+      if (oldMigration) atomicWorkspaceWrite(paths2.migration, oldMigration);
+      else rmSync4(paths2.migration, { force: true });
+    } catch {
+      failures.push("browser migration record");
+    }
+    rollbackFailed(error, [...failures, ...restoreManagedFiles(stateRoot2, snapshot)]);
     throw error;
   } finally {
     rmSync4(temporary, { recursive: true, force: true });

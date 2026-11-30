@@ -132,3 +132,17 @@ test('a failed readiness check also restores an import without browser data', as
   assert.equal(readFileSync(join(destination, 'agents/atlas/profile/MEMORY.md'), 'utf8'), 'previous memory');
   assert.equal(existsSync(join(destination, 'agents/atlas/private/new.md')), false);
 });
+
+test('if the computer cannot be confirmed stopped after a failed readiness check, the imported data is left alone', { skip: process.platform === 'win32' }, async t => {
+  const { root, destination } = fixture(t), target = { ...computer, machineId: 'destination-runner' }, previousPath = process.env.PATH;
+  t.after(() => { if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; });
+  writeFileSync(join(root, 'docker'), `#!${process.execPath}\nconsole.error('daemon unavailable');process.exit(1);\n`, { mode: 0o700 });
+  write(join(destination, 'agents/atlas/private/report.md'), 'previous report');
+  const bundle = checksum({ files: [file('private/report.md', 'new report')], checksum: '' });
+  await assert.rejects(importAgentTransfer(destination, 'atlas', bundle, target, async () => {
+    // The desktop is now in an unknown state: shutdown can no longer be confirmed.
+    process.env.PATH = `${root}:${previousPath || ''}`; process.env.OPEN_HARNESS_MOCK = '0';
+    throw new Error('Desktop control is not ready.');
+  }), /not ready\. The destination computer could not be confirmed stopped/);
+  assert.equal(readFileSync(join(destination, 'agents/atlas/private/report.md'), 'utf8'), 'new report');
+});
