@@ -422,7 +422,8 @@ async fn remove(
                 reassigned.push(p.id.clone());
             }
         }
-    } else if uses["uses"].as_array().is_some_and(|v| !v.is_empty())
+    } else if (uses["uses"].as_array().is_some_and(|v| !v.is_empty())
+        || uses["activeRuns"].as_u64().unwrap_or(0) > 0)
         && query.get("force").map(String::as_str) != Some("1")
     {
         return Err(ApiError {
@@ -483,6 +484,73 @@ mod tests {
     use super::*;
     use crate::profiles::{self, vault};
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn deletion_preserves_credentials_still_selected_by_active_snapshots() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        vault::atomic(&root.path().join("secrets.backend"), b"file")?;
+        vault::atomic(
+            &root.path().join("secrets.json"),
+            br#"{"controlToken":"test-control","ACTIVE_KEY":"active-secret"}"#,
+        )?;
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        profiles::init(&db)?;
+        profiles::recover_credentials(&db, root.path())?;
+        let mut profile = profiles::import(
+            &db,
+            &json!({"id":"worker","name":"Worker","model":{"provider":"openai","model":"mock","credentialRef":"ACTIVE_KEY"}}),
+        )?;
+        let snapshot = profiles::snapshot(&db, &profile.id)?;
+        let run = crate::runs::create(
+            &db,
+            &json!({"agentId":"worker","prompt":"Keep this credential until the run ends."}),
+        )?;
+        let run_id = run["id"].as_str().unwrap();
+        db.execute(
+            "INSERT INTO run_profiles VALUES(?,?,?,?)",
+            params![run_id, profile.id, profile.revision, snapshot.to_string()],
+        )?;
+        profile.model.choice.credential_ref.clear();
+        write_revision(&db, &mut profile)?;
+        let app = App {
+            root: Arc::new(root.path().to_owned()),
+            db: Arc::new(Mutex::new(db)),
+            token: Arc::new("test-control".into()),
+            local_url: Arc::new("http://127.0.0.1:4317".into()),
+            shutdown: tokio::sync::watch::channel(false).0,
+        };
+        for state in ["running", "waiting_approval", "waiting_input"] {
+            app.lock()
+                .execute("UPDATE runs SET state=? WHERE id=?", [state, run_id])?;
+            let error = remove(
+                State(app.clone()),
+                Path("ACTIVE_KEY".into()),
+                Query(HashMap::new()),
+            )
+            .await
+            .expect_err(
+                "Active snapshots must block deletion even after the current profile changes.",
+            );
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(error.body["usage"]["uses"], json!([]));
+            assert_eq!(error.body["usage"]["activeRuns"], 1);
+            assert_eq!(
+                Vault::load(root.path())?.values["ACTIVE_KEY"],
+                "active-secret"
+            );
+        }
+        app.lock()
+            .execute("UPDATE runs SET state='completed' WHERE id=?", [run_id])?;
+        let _ = remove(
+            State(app.clone()),
+            Path("ACTIVE_KEY".into()),
+            Query(HashMap::new()),
+        )
+        .await?;
+        assert!(!Vault::load(root.path())?.values.contains_key("ACTIVE_KEY"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rotation_delete_reassign_and_run_resolution_keep_values_scoped() -> Result<()> {

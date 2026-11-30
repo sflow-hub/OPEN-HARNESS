@@ -190,3 +190,28 @@ test('upload and download the original bytes from the jobs workspace', async ({ 
   for await (const bytes of await download.createReadStream()) chunks.push(bytes);
   expect(Buffer.concat(chunks)).toEqual(original);
 });
+
+test('a rejected job keeps the draft and selected agent without JavaScript', async ({ page, request }, testInfo) => {
+  await page.goto(base);
+  const { token } = await (await request.get(base + '/v1/bootstrap')).json();
+  const agentIds = [`draft-first-${testInfo.project.name}`, `draft-second-${testInfo.project.name}`];
+  for (const id of agentIds) {
+    const created = await request.post(base + '/v1/agents', { headers: { Authorization: `Bearer ${token}` }, data: { id, name: id, harness: 'hermes' } });
+    expect(created.status()).toBe(201);
+  }
+  await page.goto(base + '/ui/jobs');
+  const form = page.locator('form[action="/ui/jobs/submit"]');
+  await form.getByRole('combobox', { name: 'Agent', exact: true }).selectOption(agentIds[1]);
+  const draft = '   \n  ';
+  await form.getByRole('textbox', { name: 'Prompt', exact: true }).fill(draft);
+  await form.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('Enter a prompt.');
+  await expect(form.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveValue(draft);
+  await expect(form.getByRole('combobox', { name: 'Agent', exact: true })).toHaveValue(agentIds[1]);
+  const csrf = await form.locator('input[name="csrf"]').inputValue();
+  const response = await page.request.post(base + '/ui/jobs/submit', { headers: { Origin: base }, form: { csrf, agentId: 'missing-agent', prompt: '</textarea><script>draft</script> & keep this' } });
+  expect(response.status()).toBe(400);
+  const html = await response.text();
+  expect(html).toContain('&lt;/textarea&gt;&lt;script&gt;draft&lt;/script&gt; &amp; keep this');
+  expect(html).not.toContain('<script>draft</script>');
+});

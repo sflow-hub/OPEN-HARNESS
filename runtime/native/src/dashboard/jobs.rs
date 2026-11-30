@@ -7,7 +7,7 @@ use crate::App;
 use axum::{
     Form,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
@@ -86,6 +86,17 @@ pub async fn view(
     notice: Option<(String, String)>,
     watch: Option<&str>,
     page_n: usize,
+) -> Response {
+    view_with_draft(app, session, notice, watch, page_n, None).await
+}
+
+async fn view_with_draft(
+    app: &App,
+    session: Session,
+    notice: Option<(String, String)>,
+    watch: Option<&str>,
+    page_n: usize,
+    draft: Option<&SubmitForm>,
 ) -> Response {
     let agents = api::call(app, Call::Agents, None)
         .await
@@ -234,6 +245,17 @@ pub async fn view(
         }
     }
 
+    let mut agent_options = html::agent_options(&agents, &session.agent, None);
+    if draft.is_some()
+        && !session.agent.is_empty()
+        && !agents.iter().any(|agent| agent["id"] == session.agent)
+    {
+        agent_options.push_str(&html::option(
+            &session.agent,
+            &format!("{} (unavailable)", session.agent),
+            true,
+        ));
+    }
     let body = format!(
         r#"
     <section class="panel">
@@ -248,7 +270,7 @@ pub async fn view(
         <h2>Submit</h2>
         {csrf}
         <label>Agent <select name="agentId" required>{agents}</select></label>
-        <label>Prompt <textarea name="prompt" rows="4" required maxlength="20000"></textarea></label>
+        <label>Prompt <textarea name="prompt" rows="4" required maxlength="20000">{prompt}</textarea></label>
         <div class="row">
           <button type="submit" class="primary">Run</button>
           <a class="subtle" href="/ui/files?scope=shared#upload" target="_blank" rel="noopener">Upload shared files</a>
@@ -277,7 +299,8 @@ pub async fn view(
             &[]
         ),
         csrf = html::csrf_field(&session),
-        agents = html::agent_options(&agents, &session.agent, None),
+        agents = agent_options,
+        prompt = html::esc(draft.map_or("", |draft| draft.prompt.as_str())),
         stop_watch = stop_watch,
         approval = approval,
         list = list,
@@ -337,6 +360,30 @@ pub struct SubmitForm {
     pub prompt: String,
 }
 
+async fn rejected_submission(
+    app: &App,
+    session: Session,
+    form: &SubmitForm,
+    error: String,
+) -> Response {
+    let mut response = view_with_draft(
+        app,
+        session.clone(),
+        Some((error, "error".into())),
+        None,
+        0,
+        Some(form),
+    )
+    .await;
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    if let Ok(cookie) = auth::set_cookie_header(app, &session) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::SET_COOKIE, cookie);
+    }
+    response
+}
+
 pub async fn submit(
     State(app): State<App>,
     headers: HeaderMap,
@@ -350,7 +397,7 @@ pub async fn submit(
     }
     let agent = form.agent_id.trim();
     if !api::valid_id(agent) {
-        return Redirect::to(&auth::flash_err("/ui/jobs", "Select an agent.")).into_response();
+        return rejected_submission(&app, session, &form, "Select an agent.".into()).await;
     }
     session.agent = agent.to_owned();
     let result = api::call(
@@ -368,7 +415,7 @@ pub async fn submit(
                 Err(_) => Redirect::to(&dest).into_response(),
             }
         }
-        Err(e) => Redirect::to(&auth::flash_err("/ui/jobs", &e)).into_response(),
+        Err(e) => rejected_submission(&app, session, &form, e).await,
     }
 }
 
@@ -445,10 +492,16 @@ pub async fn approval(
         return Redirect::to(&auth::flash_err("/ui/jobs", &msg)).into_response();
     }
     let id = form.run_id.trim();
-    let decision = if form.decision == "deny" {
-        "deny"
-    } else {
-        "approve"
+    let decision = match form.decision.as_str() {
+        "deny" => "deny",
+        "approve" => "approve",
+        _ => {
+            return Redirect::to(&auth::flash_err(
+                &format!("/ui/jobs/{id}"),
+                "Choose approve or deny.",
+            ))
+            .into_response();
+        }
     };
     match api::call(
         &app,
@@ -466,5 +519,101 @@ pub async fn approval(
             Redirect::to(&auth::flash_ok(&format!("/ui/jobs/{id}"), msg)).into_response()
         }
         Err(e) => Redirect::to(&auth::flash_err(&format!("/ui/jobs/{id}"), &e)).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        http::{HeaderValue, header},
+        routing::post,
+    };
+    use rusqlite::Connection;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn unknown_approval_decisions_never_reach_the_coordinator() -> anyhow::Result<()> {
+        let decisions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received = decisions.clone();
+        let router = Router::new().route(
+            "/v1/runs/run-1/approval",
+            post(move |Json(value): Json<Value>| {
+                let received = received.clone();
+                async move {
+                    received
+                        .lock()
+                        .unwrap()
+                        .push(value["decision"].as_str().unwrap().to_owned());
+                    Json(json!({"ok":true}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let root = tempfile::tempdir()?;
+        let app = App {
+            root: Arc::new(root.path().to_owned()),
+            db: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+            token: Arc::new("test-control".into()),
+            local_url: Arc::new(url.clone()),
+            shutdown: tokio::sync::watch::channel(false).0,
+        };
+        let session = Session {
+            exp: chrono::Utc::now().timestamp() + 300,
+            csrf: "test-csrf".into(),
+            agent: "worker".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!(
+                "oh_session={}",
+                auth::encode_cookie(&app, &session).unwrap()
+            ))?,
+        );
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str(url.strip_prefix("http://").unwrap())?,
+        );
+        headers.insert(header::ORIGIN, HeaderValue::from_str(&url)?);
+        for decision in ["", "typo", "Approve"] {
+            approval(
+                State(app.clone()),
+                headers.clone(),
+                Form(ApprovalForm {
+                    csrf: session.csrf.clone(),
+                    run_id: "run-1".into(),
+                    approval_id: "approval-1".into(),
+                    decision: decision.into(),
+                }),
+            )
+            .await;
+        }
+        let unexpected = decisions.lock().unwrap().clone();
+        assert!(
+            unexpected.is_empty(),
+            "Invalid approval values were forwarded: {unexpected:?}"
+        );
+        for decision in ["approve", "deny"] {
+            approval(
+                State(app.clone()),
+                headers.clone(),
+                Form(ApprovalForm {
+                    csrf: session.csrf.clone(),
+                    run_id: "run-1".into(),
+                    approval_id: "approval-1".into(),
+                    decision: decision.into(),
+                }),
+            )
+            .await;
+        }
+        server.abort();
+        assert_eq!(*decisions.lock().unwrap(), ["approve", "deny"]);
+        Ok(())
     }
 }

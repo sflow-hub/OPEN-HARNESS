@@ -5443,3 +5443,30 @@ with local subprocess and socket access.
 - All three pinned images built on Linux ARM64. Each completed a real run through the Rust worker and acknowledged cancellation after a second run reached the local Chat Completions fixture. The test used a Docker CLI adapter for the VM’s rootless containerd engine. The Pi and OpenHands snapshots were warmed before their passing runs.
 - On November 22, the review revision passed 98 Rust tests, seven Chromium tests with JavaScript disabled, and three standalone worker fixtures. Network-disabled Linux ARM64 checks mounted the revised adapters in the existing pinned images. Pi 1.6.0 used its managed configuration path when a different path was supplied in the environment. OpenHands SDK 1.63.1 redacted a synthetic credential while rendering a structured terminal action.
 - The final follow-up passed 100 Rust tests, the OpenHands adapter tests, and all three standalone worker fixtures. On Linux ARM64 the pinned Pi 1.6.0 binary completed an authenticated local Chat Completions request and acknowledged cancellation after its unique test request reached the fixture. The live check used the existing Linux runner build, with the updated cancellation fixture.
+
+## Native dashboard small-fix review — November 30, 2026
+
+Three regressions were reproduced before fixing them. Failed job submission cleared
+the prompt and selected agent; the error response now retains both, escapes the
+draft as text, and identifies an unavailable agent instead of silently choosing
+another. Unrecognized approval decisions were forwarded as approve; only exact
+approve/deny values now reach the coordinator. Normal credential deletion ignored
+active run snapshots after the current profile changed; it now refuses deletion
+until those runs finish, while preserving the existing explicit override paths.
+
+All 103 Rust workspace tests passed, including native HTTP/worker integration tests.
+All 20 desktop/mobile native browser checks passed with JavaScript disabled; the new
+case covers rejected drafts, agent retention and HTML escaping. Rust formatting,
+strict workspace Clippy and diff whitespace checks passed. Rustfmt and Clippy were
+absent from the system; matching 1.93 packages were downloaded into /tmp, verified
+against apt's SHA-256 metadata and extracted without installing system packages.
+
+Checks used temporary state and synthetic credentials; no live account, paid model
+call or user-agent work was used. Logs are
+`/tmp/open-harness-simple-workspace-tests.log`,
+`/tmp/open-harness-simple-native-browser.log`,
+`/tmp/open-harness-simple-fmt.log`, and
+`/tmp/open-harness-simple-clippy.log`. Before-fix reproductions are in
+`/tmp/open-harness-simple-credentials-before.log`,
+`/tmp/open-harness-simple-approval-before.log`, and
+`/tmp/open-harness-simple-draft-before.log`.
