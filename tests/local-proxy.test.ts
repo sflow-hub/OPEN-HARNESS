@@ -43,6 +43,35 @@ test("remote bootstrap stays closed unless the proxy trust switch is explicit", 
   }
 });
 
+test("a spoofed loopback Host cannot open bootstrap when the dashboard is published beyond loopback", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalTrust = process.env.OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD;
+  const originalListen = process.env.OPEN_HARNESS_LISTEN_ADDRESS;
+  const context = { params: Promise.resolve({ path: ["v1", "bootstrap"] }) };
+  const spoofed = () => new Request("http://203.0.113.5:3000/api/local/v1/bootstrap", { headers: { Host: "localhost:3000" } });
+  try {
+    delete process.env.OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD;
+    globalThis.fetch = async () => Response.json({ token: "test-token" });
+    for (const listen of ["0.0.0.0", "192.168.1.20", "::"]) {
+      process.env.OPEN_HARNESS_LISTEN_ADDRESS = listen;
+      assert.equal((await proxyGet(spoofed(), context)).status, 403, listen);
+    }
+    for (const listen of ["127.0.0.1", "localhost", "::1"]) {
+      process.env.OPEN_HARNESS_LISTEN_ADDRESS = listen;
+      assert.equal((await proxyGet(spoofed(), context)).status, 200, listen);
+    }
+    process.env.OPEN_HARNESS_LISTEN_ADDRESS = "0.0.0.0";
+    process.env.OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD = "1";
+    assert.equal((await proxyGet(spoofed(), context)).status, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalTrust === undefined) delete process.env.OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD;
+    else process.env.OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD = originalTrust;
+    if (originalListen === undefined) delete process.env.OPEN_HARNESS_LISTEN_ADDRESS;
+    else process.env.OPEN_HARNESS_LISTEN_ADDRESS = originalListen;
+  }
+});
+
 test("the dashboard proxy forwards only coordinator paths and no hosted dispatch header", async () => {
   const originalFetch = globalThis.fetch;
   try {

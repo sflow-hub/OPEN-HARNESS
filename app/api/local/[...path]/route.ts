@@ -24,8 +24,18 @@ function proxyable(path: string[]) {
 // creation, host-path container mounts and direct OS-account execution. Serve it only
 // when the dashboard was reached over loopback, unless the operator has explicitly
 // accepted responsibility for authenticating remote access in front of this app.
+//
+// The Host header is chosen by the client, so on its own it only stops a browser that was
+// sent here under another name (DNS rebinding); `curl -H 'Host: localhost'` passes it.
+// Route handlers cannot see the TCP peer, and behind Docker's port publishing the peer is
+// not the client anyway. So when the dashboard is published on a non-loopback address
+// (OPEN_HARNESS_LISTEN_ADDRESS, passed in by compose.yaml), bootstrap is closed outright
+// unless remote access was explicitly accepted.
+const LOOPBACK_ADDRESS = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/i;
 function bootstrapAllowed(request: Request) {
   if (process.env.OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD === '1') return true;
+  const listen = process.env.OPEN_HARNESS_LISTEN_ADDRESS?.trim();
+  if (listen && !LOOPBACK_ADDRESS.test(listen)) return false;
   const host = request.headers.get('host');
   return Boolean(host && LOOPBACK_HOST.test(host));
 }
@@ -35,7 +45,7 @@ async function proxy(request: Request, context: Context) {
   if (!proxyable(path)) return Response.json({ error: 'This path is not available through the dashboard.' }, { status: 404 });
   if (path.join('/') === BOOTSTRAP_PATH && !bootstrapAllowed(request)) {
     return Response.json({
-      error: 'Open Harness will not hand the control token to a remote dashboard. Reach it over localhost, or put it behind an authenticated HTTPS reverse proxy and set OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD=1.',
+      error: 'Open Harness will not hand the control token to a remote dashboard. Reach it over localhost with OPEN_HARNESS_LISTEN_ADDRESS left at 127.0.0.1, or put it behind an authenticated HTTPS reverse proxy and set OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD=1.',
     }, { status: 403 });
   }
   const incoming = new URL(request.url);

@@ -36,6 +36,8 @@ services:
       OPEN_HARNESS_STATE_DIR: /data
       OPEN_HARNESS_PUBLIC_URL: ${OPEN_HARNESS_PUBLIC_URL:-http://localhost:3000/api/local}
       OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD: ${OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD:-0}
+      # The dashboard closes token bootstrap when published beyond loopback (route.ts).
+      OPEN_HARNESS_LISTEN_ADDRESS: ${OPEN_HARNESS_LISTEN_ADDRESS:-127.0.0.1}
     volumes:
       - harness-data:/data
       - harness-docker-socket:/run/harness-docker
