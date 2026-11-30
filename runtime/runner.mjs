@@ -586,14 +586,14 @@ function nativeRuntimeProbe(profileHome, input) {
   if (value.error) throw new Error(String(value.error));
   return value;
 }
-function atomic(path, data) {
-  writeFileSync2(`${path}.tmp`, data, { mode: 384 });
-  renameSync(`${path}.tmp`, path);
-  chmodSync(path, 384);
+function atomic(path2, data) {
+  writeFileSync2(`${path2}.tmp`, data, { mode: 384 });
+  renameSync(`${path2}.tmp`, path2);
+  chmodSync(path2, 384);
 }
 function prepareProfile(root, profile, effective, secrets, token, runId, options = {}) {
   const dir = join3(root, "agents", profile.id), home = join3(dir, "profile"), managed = join3(dir, "managed");
-  for (const path of [home, managed, join3(dir, "private")]) mkdirSync3(path, { recursive: true });
+  for (const path2 of [home, managed, join3(dir, "private")]) mkdirSync3(path2, { recursive: true });
   const mcp = {};
   const coordination = join3(managed, "coordination.mjs");
   copyFileSync(join3(import.meta.dirname, "hermes", "coordination.mjs"), coordination);
@@ -654,7 +654,7 @@ function normalizeModels(result) {
 // runtime/transfer-files.ts
 import { createHash as createHash2 } from "node:crypto";
 import { lstatSync as lstatSync2, mkdirSync as mkdirSync5, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
-import { dirname, join as join4, normalize, relative, resolve as resolve3 } from "node:path";
+import path, { dirname, join as join4, normalize, relative, resolve as resolve3 } from "node:path";
 
 // runtime/safe-fs.ts
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync as mkdirSync4, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync as renameSync2, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync as writeFileSync3, writeSync } from "node:fs";
@@ -1022,9 +1022,13 @@ function exportAgentFiles(stateRoot2, agentId) {
       throw error;
     }
   };
-  for (const path of allowedRoots) visit(path, 0);
+  for (const path2 of allowedRoots) visit(path2, 0);
   files.sort((a, b) => a.path.localeCompare(b.path));
   return { files, checksum: digest(files.map((file) => `${file.path}:${file.checksum}`).join("\n")) };
+}
+function insideRoot(root, target, paths = path) {
+  const rel = paths.relative(root, target);
+  return rel === "" || rel !== ".." && !rel.startsWith(".." + paths.sep) && !paths.isAbsolute(rel);
 }
 function importAgentFiles(stateRoot2, agentId, bundle) {
   const agentRoot = resolve3(stateRoot2, "agents", agentId);
@@ -1033,7 +1037,7 @@ function importAgentFiles(stateRoot2, agentId, bundle) {
     const clean = normalize(file.path).replaceAll("\\", "/");
     if (clean.startsWith("../") || !allowedRoots.some((root) => clean === root || clean.startsWith(root + "/"))) throw new Error("Transfer contains an invalid managed path.");
     const target = resolve3(agentRoot, clean);
-    if (!target.startsWith(agentRoot + "/") && target !== agentRoot) throw new Error("Transfer path escaped the agent workspace.");
+    if (!insideRoot(agentRoot, target)) throw new Error("Transfer path escaped the agent workspace.");
     const data = Buffer.from(file.data, "base64");
     total += data.length;
     if (total > 1e8 || digest(data) !== file.checksum) throw new Error("Transfer checksum validation failed.");
@@ -1099,14 +1103,14 @@ var service = "dev.openharness.secrets";
 function command2(name, args2, input) {
   return spawnSync4(name, args2, { input, encoding: "utf8", timeout: 8e3, windowsHide: true, maxBuffer: 2e6 });
 }
-var account = (path) => `open-harness-${createHash3("sha256").update(path).digest("hex").slice(0, 16)}`;
+var account = (path2) => `open-harness-${createHash3("sha256").update(path2).digest("hex").slice(0, 16)}`;
 var DISABLED = { state: "unavailable", backend: "OS vault", reason: "OPEN_HARNESS_DISABLE_OS_VAULT=1 is set." };
-function loadVault(path) {
+function loadVault(path2) {
   if (process.env.OPEN_HARNESS_DISABLE_OS_VAULT === "1") return DISABLED;
   try {
     if (process.platform === "darwin") {
       const backend = "macOS Keychain";
-      const result = command2("security", ["find-generic-password", "-s", service, "-a", account(path), "-w"]);
+      const result = command2("security", ["find-generic-password", "-s", service, "-a", account(path2), "-w"]);
       if (result.status === 0) return { state: "ok", value: result.stdout.trim(), backend };
       if (result.status === 44) return { state: "empty", backend };
       return { state: "unavailable", backend, reason: result.error ? result.error.message : (result.stderr || "").trim() || `security exited ${result.status}.` };
@@ -1114,14 +1118,14 @@ function loadVault(path) {
     if (process.platform === "linux") {
       const backend = "system password vault";
       if (!process.env.DBUS_SESSION_BUS_ADDRESS) return { state: "unavailable", backend, reason: "No D-Bus session is available, so the password vault cannot be reached." };
-      const result = command2("secret-tool", ["lookup", "application", service, "workspace", account(path)]);
+      const result = command2("secret-tool", ["lookup", "application", service, "workspace", account(path2)]);
       if (result.status === 0) return result.stdout.trim() ? { state: "ok", value: result.stdout.trim(), backend } : { state: "empty", backend };
       if (result.status === 1 && !(result.stderr || "").trim()) return { state: "empty", backend };
       return { state: "unavailable", backend, reason: result.error ? result.error.message : (result.stderr || "").trim() || `secret-tool exited ${result.status}.` };
     }
     if (process.platform === "win32") {
       const backend = "Windows account vault";
-      const target = `${process.env.APPDATA || dirname2(process.execPath)}\\Open Harness\\${account(path)}.dpapi`;
+      const target = `${process.env.APPDATA || dirname2(process.execPath)}\\Open Harness\\${account(path2)}.dpapi`;
       const script = "$p=$args[0];if(-not (Test-Path -LiteralPath $p)){exit 44};$b=[IO.File]::ReadAllBytes($p);$d=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Out.Write([Text.Encoding]::UTF8.GetString($d))";
       const result = command2("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script, target]);
       if (result.status === 0 && result.stdout) return { state: "ok", value: result.stdout, backend };
@@ -1133,13 +1137,13 @@ function loadVault(path) {
     return { state: "unavailable", backend: "OS vault", reason: error instanceof Error ? error.message : "The OS vault could not be read." };
   }
 }
-function saveVault(path, value) {
+function saveVault(path2, value) {
   if (process.env.OPEN_HARNESS_DISABLE_OS_VAULT === "1") return null;
   try {
-    if (process.platform === "darwin") return command2("security", ["add-generic-password", "-U", "-s", service, "-a", account(path), "-w", value]).status === 0 ? "macOS Keychain" : null;
-    if (process.platform === "linux" && process.env.DBUS_SESSION_BUS_ADDRESS) return command2("secret-tool", ["store", "--label=Open Harness credentials", "application", service, "workspace", account(path)], value).status === 0 ? "system password vault" : null;
+    if (process.platform === "darwin") return command2("security", ["add-generic-password", "-U", "-s", service, "-a", account(path2), "-w", value]).status === 0 ? "macOS Keychain" : null;
+    if (process.platform === "linux" && process.env.DBUS_SESSION_BUS_ADDRESS) return command2("secret-tool", ["store", "--label=Open Harness credentials", "application", service, "workspace", account(path2)], value).status === 0 ? "system password vault" : null;
     if (process.platform === "win32") {
-      const target = `${process.env.APPDATA || dirname2(process.execPath)}\\Open Harness\\${account(path)}.dpapi`;
+      const target = `${process.env.APPDATA || dirname2(process.execPath)}\\Open Harness\\${account(path2)}.dpapi`;
       const script = "$p=$args[0];$v=[Console]::In.ReadToEnd();$d=Split-Path -Parent $p;New-Item -ItemType Directory -Force -Path $d|Out-Null;$b=[Text.Encoding]::UTF8.GetBytes($v);$e=[Security.Cryptography.ProtectedData]::Protect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);[IO.File]::WriteAllBytes($p,$e)";
       return command2("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script, target], value).status === 0 ? "Windows account vault" : null;
     }
@@ -1150,19 +1154,19 @@ function saveVault(path, value) {
 var SecretsUnavailableError = class extends Error {
 };
 var SecretStore = class {
-  constructor(path) {
-    this.path = path;
+  constructor(path2) {
+    this.path = path2;
     this.backend = "restricted local file";
-    mkdirSync6(dirname2(path), { recursive: true });
-    this.markerPath = `${path.replace(/\.json$/, "")}.backend`;
+    mkdirSync6(dirname2(path2), { recursive: true });
+    this.markerPath = `${path2.replace(/\.json$/, "")}.backend`;
     const recorded = existsSync2(this.markerPath) ? readFileSync2(this.markerPath, "utf8").trim() : "";
-    const vaulted = loadVault(path);
-    const onDisk = existsSync2(path);
+    const vaulted = loadVault(path2);
+    const onDisk = existsSync2(path2);
     if (vaulted.state === "ok") {
       this.values = this.parse(vaulted.value, vaulted.backend);
       this.backend = vaulted.backend;
     } else if (onDisk) {
-      this.values = this.parse(readFileSync2(path, "utf8"), path);
+      this.values = this.parse(readFileSync2(path2, "utf8"), path2);
       this.backend = "restricted local file";
     } else if (recorded.startsWith("vault")) {
       const detail = vaulted.state === "unavailable" ? vaulted.reason : "The vault reports no stored credentials.";
@@ -1176,7 +1180,7 @@ Nothing was changed. Delete ${this.markerPath} to start over with an empty crede
       this.values.controlToken = crypto.randomUUID() + crypto.randomUUID();
       this.save();
     } else this.record();
-    if (existsSync2(path)) chmodSync2(path, 384);
+    if (existsSync2(path2)) chmodSync2(path2, 384);
   }
   get token() {
     return this.values.controlToken;
@@ -1380,10 +1384,10 @@ var headers = { Authorization: `Bearer ${credentials.token}`, "X-Open-Harness-Ma
 var PermanentDeliveryError = class extends Error {
 };
 var permanentStatus = (status) => status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status);
-async function request(path, init = {}, retry = false) {
+async function request(path2, init = {}, retry = false) {
   for (; ; ) {
     try {
-      const response = await fetch(credentials.coordinator + path, { ...init, headers: { ...headers, ...init.headers } });
+      const response = await fetch(credentials.coordinator + path2, { ...init, headers: { ...headers, ...init.headers } });
       const value = await response.json().catch((error) => {
         if (response.ok) throw error;
         return {};

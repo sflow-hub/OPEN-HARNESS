@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { exportAgentFiles, importAgentFiles, type TransferBundle } from '../runtime/transfer-files';
+import { exportAgentFiles, importAgentFiles, insideRoot, type TransferBundle } from '../runtime/transfer-files';
+import { posix, win32 } from 'node:path';
 
 import { __setSafeFsHook, safeFsMode } from '../runtime/safe-fs';
 
@@ -120,4 +121,15 @@ test('import commits into the held parent after a parent swap', { skip: safeFsMo
   importAgentFiles(state, 'atlas', bundle(['private/dest/file.txt']));
   assert.equal(swapped, true); assert.equal(readFileSync(join(agent, 'private', 'held', 'file.txt'), 'utf8'), 'imported');
   assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'outside'); assert.deepEqual(readdirSync(outside), ['file.txt']); assertNoStaging(state);
+});
+
+test('import containment uses native path semantics, including Windows', () => {
+  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'C:\\state\\agents\\atlas\\private\\a.txt', win32), true);
+  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'C:\\state\\agents\\atlas', win32), true);
+  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'C:\\state\\agents\\atlas-other\\a.txt', win32), false);
+  assert.equal(insideRoot('C:\\state\\agents\\atlas', 'D:\\elsewhere\\a.txt', win32), false);
+  assert.equal(insideRoot('/state/agents/atlas', '/state/agents/atlas/private/a.txt', posix), true);
+  assert.equal(insideRoot('/state/agents/atlas', '/state/agents/atlas/..foo', posix), true);
+  assert.equal(insideRoot('/state/agents/atlas', '/state/agents/atlas-other/a.txt', posix), false);
+  assert.equal(insideRoot('/state/agents/atlas', '/state/agents', posix), false);
 });

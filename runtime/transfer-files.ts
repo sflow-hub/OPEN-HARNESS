@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, normalize, relative, resolve } from 'node:path';
+import path, { dirname, join, normalize, relative, resolve } from 'node:path';
 import { listInside, mkdirInside, readInside, renameIntoInside, SafeFsError, statInside } from './safe-fs';
 
 export type TransferBundle = { files: Array<{ path: string; data: string; checksum: string }>; checksum: string };
@@ -36,11 +36,17 @@ export function exportAgentFiles(stateRoot: string, agentId: string): TransferBu
   for (const path of allowedRoots) visit(path, 0);
   files.sort((a,b) => a.path.localeCompare(b.path)); return { files, checksum: digest(files.map(file => `${file.path}:${file.checksum}`).join('\n')) };
 }
+// Containment with the platform's own separator. The old `startsWith(root + '/')` never
+// matched a Windows path, so every file of a transfer to a Windows runner was rejected.
+export function insideRoot(root: string, target: string, paths: typeof path.posix = path) {
+  const rel = paths.relative(root, target);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + paths.sep) && !paths.isAbsolute(rel));
+}
 export function importAgentFiles(stateRoot: string, agentId: string, bundle: TransferBundle) {
   const agentRoot = resolve(stateRoot, 'agents', agentId); let total = 0;
   const validated = bundle.files.map(file => {
     const clean = normalize(file.path).replaceAll('\\', '/'); if (clean.startsWith('../') || !allowedRoots.some(root => clean === root || clean.startsWith(root + '/'))) throw new Error('Transfer contains an invalid managed path.');
-    const target = resolve(agentRoot, clean); if (!target.startsWith(agentRoot + '/') && target !== agentRoot) throw new Error('Transfer path escaped the agent workspace.');
+    const target = resolve(agentRoot, clean); if (!insideRoot(agentRoot, target)) throw new Error('Transfer path escaped the agent workspace.');
     const data = Buffer.from(file.data, 'base64'); total += data.length; if (total > 100_000_000 || digest(data) !== file.checksum) throw new Error('Transfer checksum validation failed.');
     return { target, data };
   });
