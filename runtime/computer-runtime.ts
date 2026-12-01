@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { ComputerConfig } from '../lib/agent-profile';
 import { assertSandboxedComputer } from './computer-validation';
 import { commandAsync } from './commands';
-import { containerStateKey, imageContractAsync, MANAGED_LABEL, runtimeImageIdentity, STATE_LABEL, stateSharingAsync, stopAgentContainers } from './hermes';
+import { containerStateKey, containerUser, imageContractAsync, MANAGED_LABEL, runtimeImageIdentity, STATE_LABEL, stateSharingAsync, stopAgentContainers } from './hermes';
 import { HERMES_IMAGE } from './readiness';
 import { atomicWorkspaceWrite, readWorkspaceFile, safeWorkspacePath } from './path-safety';
 import { withContainerAdmission } from './container-admission';
@@ -112,7 +112,7 @@ export function desktopContainerArguments(agentId: string, stateRoot: string, co
   const paths = desktopResourcePaths(agentId, stateRoot, computer);
   // A shared service must not restart when a different member has different task limits.
   return ['--name', paths.name, '--label', `${MANAGED_LABEL}=1`, '--label', `${STATE_LABEL}=${containerStateKey(stateRoot)}`, '--label', `${ROLE_LABEL}=desktop`, '--label', `${RESOURCE_LABEL}=${paths.key}`, '--label', `open-harness.config=${signature(paths.key, imageId)}`,
-    '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL', '--pids-limit', '256', '--memory', '1024m', '--cpus', '1', '--user', `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+    '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL', '--pids-limit', '256', '--memory', '1024m', '--cpus', '1', '--user', containerUser(),
     '-e', 'OPEN_HARNESS_RUNTIME_ROLE=desktop', '-e', 'OPEN_HARNESS_VIRTUAL_DESKTOP=1', '-e', 'DISPLAY=:99', '-e', 'HOME=/workspace/desktop', '-e', 'HERMES_HOME=/workspace/desktop/.hermes', '-e', 'AGENT_BROWSER_PROFILE=/workspace/desktop/.config/chromium', '-e', 'OPEN_HARNESS_DOWNLOAD_DIR=/workspace/exchange/downloads',
     '--workdir', '/workspace/desktop', '-v', `${paths.home}:/workspace/desktop`, '-v', `${paths.staging}:/workspace/exchange`, HERMES_IMAGE];
 }

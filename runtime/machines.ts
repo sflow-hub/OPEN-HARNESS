@@ -184,6 +184,24 @@ export class Machines {
     const value = payload as { snapshot?: AgentProfile; profile?: AgentProfile } | null;
     assertSandboxedComputer(value?.snapshot?.computer); assertSandboxedComputer(value?.profile?.computer);
   }
+  // Store's constructor marks runs that were active at shutdown as interrupted. Their queued
+  // commands would otherwise still be leased later and start work the coordinator no longer
+  // tracks or can stop. Stop commands are kept: a runner may still be executing the run.
+  // Transfer steps whose transfer the constructor already failed are retired the same way, so
+  // a late export or import cannot run after the transfer was reported failed.
+  failOrphanedQueued(isActive: (runId: string) => boolean) {
+    const rows = this.db.prepare("SELECT id, machine_id, kind, payload_json FROM runner_commands WHERE state='queued'").all() as Array<{ id: string; machine_id: string; kind: string; payload_json: string }>;
+    let failed = 0;
+    for (const row of rows) {
+      const runId = row.kind === 'stop' ? '' : this.command(row.id)?.runId;
+      let transferId = '';
+      if (row.kind === 'export-agent' || row.kind === 'import-agent') { try { transferId = String((JSON.parse(row.payload_json) as { transferId?: unknown })?.transferId || ''); } catch { transferId = ''; } }
+      const transferGone = transferId && !this.db.prepare("SELECT 1 FROM agent_transfers WHERE id=? AND state IN ('queued','exporting','importing','verifying')").get(transferId);
+      if (transferGone) { this.finish(row.machine_id, row.id, { error: 'The coordinator restarted before a runner accepted this transfer step, and the transfer was failed.', interrupted: true }, true); failed++; }
+      else if (runId && !isActive(runId)) { this.finish(row.machine_id, row.id, { error: 'The coordinator restarted before a runner accepted this command, and its run was interrupted.', interrupted: true }, true); failed++; }
+    }
+    return failed;
+  }
   poll(machineId: string) {
     const rows = this.db.prepare("SELECT * FROM runner_commands WHERE machine_id=? AND state='queued' ORDER BY created_at LIMIT 10").all(machineId) as CommandRow[];
     const leased = now(), commands = [];
