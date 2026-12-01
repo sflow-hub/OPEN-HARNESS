@@ -202,12 +202,13 @@ async function control(command: RunnerCommand) {
       if (profile) validateComputerTarget(profile, await capabilities(), Array.isArray(command.payload.requiredSecrets) ? command.payload.requiredSecrets.map(String) : [], name => runnerSecrets.has(name) || Boolean(process.env[name]));
       // Only authenticated ciphertext enters the command queue; opened files live in memory until restore.
       const bundle = await openAgentTransfer(command.payload.sealedTransfer, binding, credentials.encryptionPrivateKey);
-      const imported = await importAgentTransfer(stateRoot, command.agentId, bundle, profile.computer);
-      if (profile?.computer.desktop !== 'none' && profile) {
+      // The desktop check runs inside the import, so a failure restores this computer's previous data.
+      const ready = profile.computer.desktop !== 'none' ? async () => {
         const check = { action: 'computer', desktop: profile.computer.desktop };
         const result = await runtimeProbe(await ensureDesktopContainerAsync(profile.id, stateRoot, profile.computer), check);
         if (!result.ok) throw new Error(String(result.message || 'Desktop control is not ready on the destination computer.'));
-      }
+      } : undefined;
+      const imported = await importAgentTransfer(stateRoot, command.agentId, bundle, profile.computer, ready);
       await finish(command, { ...imported, validated: true }); return;
     }
     if (command.kind.startsWith('probe-')) {

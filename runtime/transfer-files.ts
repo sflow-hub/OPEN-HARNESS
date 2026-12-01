@@ -5,7 +5,7 @@ import type { ComputerConfig } from '../lib/agent-profile';
 import { atomicWorkspaceWrite, readWorkspaceFile, safeWorkspacePath } from './path-safety';
 import { desktopResourcePaths, migrateBrowser, runningDesktopContainer, stopAgentComputer } from './computer-runtime';
 import { runningAgentContainer } from './hermes';
-import { listInside, mkdirInside, readInside, renameIntoInside, SafeFsError, statInside } from './safe-fs';
+import { listInside, mkdirInside, readInside, renameIntoInside, SafeFsError, statInside, unlinkInside } from './safe-fs';
 import { assertSandboxedComputer } from './computer-validation';
 
 type TransferFile = { path: string; data: string; checksum: string };
@@ -113,6 +113,38 @@ function writeManagedFiles(stateRoot: string, files: ReturnType<typeof validateB
     throw error;
   } finally { rmSync(staging, { recursive: true, force: true }); }
 }
+// The destination files an import replaces, read before anything is written, so a failed
+// write or a failed readiness check can put the destination back as it was.
+type ManagedSnapshot = Array<ReturnType<typeof validateBundle>['files'][number] & { prior: Buffer | null }>;
+const snapshotBytes = 100_000_000;
+function snapshotManagedFiles(stateRoot: string, files: ReturnType<typeof validateBundle>['files']): ManagedSnapshot {
+  let total = 0;
+  return files.map(file => {
+    try {
+      const prior = readInside(stateRoot, file.name, { maxBytes: snapshotBytes - total }) as Buffer; total += prior.length;
+      return { ...file, prior };
+    } catch (error) {
+      if (error instanceof SafeFsError && error.code === 'not-found') return { ...file, prior: null };
+      if (error instanceof SafeFsError && error.code === 'too-large') throw new Error('The destination files this transfer would replace exceed 100 MB, so they could not be kept for rollback. Nothing was changed.');
+      throw error;
+    }
+  });
+}
+// Best effort: each file is restored independently and failures are returned, not thrown,
+// so one stuck file does not stop the rest from being put back.
+function restoreManagedFiles(stateRoot: string, snapshot: ManagedSnapshot) {
+  const failures: string[] = [];
+  for (const file of snapshot) {
+    try {
+      if (file.prior) writeManagedFiles(stateRoot, [{ name: file.name, target: file.target, data: Buffer.from(file.prior) }]);
+      else unlinkInside(stateRoot, file.name);
+    } catch (error) { if (!(error instanceof SafeFsError && error.code === 'not-found')) failures.push(file.name); }
+  }
+  return failures;
+}
+function rollbackFailed(error: unknown, failures: string[]) {
+  if (failures.length && error instanceof Error) error.message += ` Some destination data could not be restored (${failures.slice(0, 5).join(', ')}${failures.length > 5 ? ', ...' : ''}).`;
+}
 export function importAgentFiles(stateRoot: string, agentId: string, bundle: TransferBundle) {
   if (bundle?.browser) throw new Error('This transfer contains a private browser. Import it through the stopped computer transfer API.');
   const { files, checksum } = validateBundle(stateRoot, agentId, bundle); writeManagedFiles(stateRoot, files);
@@ -150,7 +182,10 @@ export async function exportAgentTransfer(stateRoot: string, agentId: string, co
   if (Buffer.byteLength(JSON.stringify(bundle)) > AGENT_TRANSFER_CLEAR_LIMIT) throw new Error('The saved browser transfer is too large. Source data was preserved.');
   return bundle;
 }
-export async function importAgentTransfer(stateRoot: string, agentId: string, bundle: TransferBundle, computer: ComputerConfig) {
+// `ready` checks the destination once the data is in place (for example, that desktop control
+// works). If it fails, the agent computer is stopped and every replaced file and the browser
+// profile are restored, so a failed transfer leaves the destination as it was.
+export async function importAgentTransfer(stateRoot: string, agentId: string, bundle: TransferBundle, computer: ComputerConfig, ready?: () => Promise<void>) {
   const target = transferComputer(computer), validated = validateBundle(stateRoot, agentId, bundle);
   let browser = validated.browser;
   if (!browser) {
@@ -158,7 +193,21 @@ export async function importAgentTransfer(stateRoot: string, agentId: string, bu
     if (legacy.length) browser = legacy.filter(file => !file.path.replaceAll('\\', '/').split('/').some(part => volatileBrowser.has(part))).map(file => ({ path: file.path.replaceAll('\\', '/').slice(legacyPrefix.length), data: Buffer.from(file.data, 'base64') }));
   }
   await stopped(stateRoot, agentId, target);
-  if (!browser) { writeManagedFiles(stateRoot, validated.files); return { checksum: validated.checksum, files: bundle.files.length }; }
+  const managed = browser ? validated.files.filter(file => !relative(safeWorkspacePath(stateRoot, `agents/${agentId}`), file.target).replaceAll('\\', '/').startsWith(legacyPrefix)) : validated.files;
+  const snapshot = snapshotManagedFiles(stateRoot, managed);
+  let checking = false;
+  // After a failed readiness check the computer may be running on the imported data; it must
+  // be confirmed stopped before anything under it is put back.
+  const stopForRollback = async (error: unknown) => {
+    if (!checking) return;
+    try { await stopped(stateRoot, agentId, target); }
+    catch { if (error instanceof Error) error.message += ' The destination computer could not be confirmed stopped, so the imported data was left in place.'; throw error; }
+  };
+  if (!browser) {
+    try { writeManagedFiles(stateRoot, managed); checking = true; await ready?.(); }
+    catch (error) { await stopForRollback(error); rollbackFailed(error, restoreManagedFiles(stateRoot, snapshot)); throw error; }
+    return { checksum: validated.checksum, files: bundle.files.length };
+  }
   const paths = desktopResourcePaths(agentId, stateRoot, target), temporary = safeWorkspacePath(stateRoot, `computers/${paths.key}/transfer-${randomUUID()}`), backup = safeWorkspacePath(stateRoot, `computers/${paths.key}/before-transfer-${randomUUID()}`);
   if (existsSync(paths.migration) || existsSync(safeWorkspacePath(stateRoot, `agents/${agentId}/private/.config/chromium`))) await migrateBrowser(agentId, stateRoot, target);
   const oldMigration = existsSync(paths.migration) ? readWorkspaceFile(paths.migration) : null;
@@ -166,17 +215,23 @@ export async function importAgentTransfer(stateRoot: string, agentId: string, bu
   try {
     mkdirSync(temporary, { recursive: true, mode: 0o700 });
     for (const file of browser) { const path = safeWorkspacePath(temporary, file.path); mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); writeFileSync(path, file.data, { mode: 0o600, flag: 'wx' }); }
-    writeManagedFiles(stateRoot, validated.files.filter(file => !relative(safeWorkspacePath(stateRoot, `agents/${agentId}`), file.target).replaceAll('\\', '/').startsWith(legacyPrefix)));
+    writeManagedFiles(stateRoot, managed);
     safeWorkspacePath(stateRoot, relative(stateRoot, paths.browser)); mkdirSync(dirname(paths.browser), { recursive: true, mode: 0o700 });
     // A crash between directory renames must fail closed instead of migrating a stale legacy browser.
     atomicWorkspaceWrite(paths.migration, JSON.stringify({ version: 0, resourceKey: paths.key, source: 'agent-transfer-incomplete', backup: existsSync(paths.browser) ? relative(stateRoot, backup) : null, staged: relative(stateRoot, temporary), previousMigration: oldMigration ? JSON.parse(oldMigration.toString('utf8')) : null }));
     if (existsSync(paths.browser)) { if (!lstatSync(paths.browser).isDirectory()) throw new Error('The destination browser profile is not a directory.'); renameSync(paths.browser, backup); preserved = true; }
     renameSync(temporary, paths.browser); replaced = true;
     atomicWorkspaceWrite(paths.migration, JSON.stringify({ version: 2, resourceKey: paths.key, source: 'agent-transfer', archive: oldMigration ? JSON.parse(oldMigration.toString('utf8')).archive || null : null, backup: preserved ? relative(stateRoot, backup) : null, migratedAt: new Date().toISOString() }));
+    checking = true; await ready?.();
   } catch (error) {
-    if (replaced) rmSync(paths.browser, { recursive: true, force: true });
-    if (preserved) renameSync(backup, paths.browser);
-    if (oldMigration) atomicWorkspaceWrite(paths.migration, oldMigration); else rmSync(paths.migration, { force: true });
+    await stopForRollback(error);
+    const failures: string[] = [];
+    try {
+      if (replaced) rmSync(paths.browser, { recursive: true, force: true });
+      if (preserved) renameSync(backup, paths.browser);
+    } catch { failures.push('browser profile'); }
+    try { if (oldMigration) atomicWorkspaceWrite(paths.migration, oldMigration); else rmSync(paths.migration, { force: true }); } catch { failures.push('browser migration record'); }
+    rollbackFailed(error, [...failures, ...restoreManagedFiles(stateRoot, snapshot)]);
     throw error;
   } finally { rmSync(temporary, { recursive: true, force: true }); }
   return { checksum: validated.checksum, files: bundle.files.length, browserFiles: browser.length };
