@@ -327,7 +327,7 @@ export function stateSharing(stateRoot: string): SharingProbe {
     const token = randomUUID();
     // 0o644 so the container user can read it whether or not it shares our uid.
     writeFileSync(join(dir, 'canary'), token, { mode: 0o644 });
-    const result = spawnSync("docker", ["run", "--rm", "--user", `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
+    const result = spawnSync("docker", ["run", "--rm", "--user", containerUser(),
       "-v", `${dir}:/probe:ro`, HERMES_IMAGE, "cat", "/probe/canary"], { encoding: "utf8", timeout: 60_000 });
     value = result.stdout.trim() === token
       ? { ok: true, detail: 'Docker can read the Open Harness data folder.' }
@@ -347,8 +347,19 @@ export function stateSharing(stateRoot: string): SharingProbe {
 // documents as a supported operation -- the old container was reused with its mounts still
 // pointing at the previous path, Docker recreated that path empty, and every run died with
 // "Hermes gateway exited during startup" and a log line blaming the image.
-export function containerSignature(selected: ComputerConfig, imageId: string, stateRoot = '', teamIds: string[] = [], agentId = '') {
-  return createHash('sha256').update(JSON.stringify({ role: 'execution-v1', ...(safeTeamIds(teamIds).length ? { teamIds: safeTeamIds(teamIds) } : {}), ...((selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}), ...(agentId.length > 48 ? { agentId } : {}), access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...(selected.browserSessionTeamId ? { browserSessionTeamId: selected.browserSessionTeamId, machineId: selected.machineId } : {}), imageId, stateRoot: stateRoot && resolve(stateRoot), ...(requiresFolderVerification(selected) ? { folderStartup: 'verified-inert-v1' } : {}) })).digest('hex').slice(0, 24);
+// Agent containers run as the coordinator's own uid:gid so they can read the 0600 profile
+// and coordination files it writes. `||` here once mapped root's uid 0 to 1000, leaving a
+// root coordinator's files unreadable inside the container. 1000 is only for platforms
+// without getuid (Windows).
+export function containerUser(ids: { uid?: number; gid?: number } = { uid: process.getuid?.(), gid: process.getgid?.() }) {
+  return `${ids.uid ?? 1000}:${ids.gid ?? 1000}`;
+}
+// Only ids 0 changed meaning (they used to become 1000), so only those enter the container
+// signature: an existing container started under the old mapping is rebuilt, and every
+// other container keeps its signature.
+function signatureUser(user = containerUser()) { return user.split(':').includes('0') ? user : ''; }
+export function containerSignature(selected: ComputerConfig, imageId: string, stateRoot = '', teamIds: string[] = [], agentId = '', user = '') {
+  return createHash('sha256').update(JSON.stringify({ role: 'execution-v1', ...(safeTeamIds(teamIds).length ? { teamIds: safeTeamIds(teamIds) } : {}), ...((selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}), ...(agentId.length > 48 ? { agentId } : {}), access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...(selected.browserSessionTeamId ? { browserSessionTeamId: selected.browserSessionTeamId, machineId: selected.machineId } : {}), imageId, stateRoot: stateRoot && resolve(stateRoot), ...(requiresFolderVerification(selected) ? { folderStartup: 'verified-inert-v1' } : {}), ...(user ? { user } : {}) })).digest('hex').slice(0, 24);
 }
 // Short-lived so a rebuild from Settings takes effect without restarting the coordinator.
 let imageIdCache: { id: string; at: number } | null = null;
@@ -480,7 +491,7 @@ export function ensureContainer(agentId: string, stateRoot: string, computer?: C
   });
   const pinned = requiresFolderVerification(selected) ? pinSelectedFolders(selected.folders) : null;
   try {
-    const signature = containerSignature(selected, currentImageId(), stateRoot, teamIds, agentId);
+    const signature = containerSignature(selected, currentImageId(), stateRoot, teamIds, agentId, signatureUser());
     let name = names[0], container = inspectContainer(name);
     if (!container || !ownsContainer(container, safe, stateRoot)) {
       const alternate = inspectContainer(names[1]);
@@ -501,7 +512,7 @@ export function ensureContainer(agentId: string, stateRoot: string, computer?: C
     const profile = `${stateRoot}/agents/${safe}/profile`, privateDir = `${stateRoot}/agents/${safe}/private`, shared = `${stateRoot}/shared`;
     const args = ["--name", name, '--label', 'open-harness.role=execution', '--label', `open-harness.config=${signature}`, '--label', `${MANAGED_LABEL}=1`, '--label', `${STATE_LABEL}=${containerStateKey(stateRoot)}`, "--security-opt", "no-new-privileges",
       "--cap-drop", "ALL", "--pids-limit", "512", "--memory", `${Math.round(selected.resources.memoryMb)}m`, "--cpus", String(selected.resources.cpu), "--add-host", "host.docker.internal:host-gateway",
-      "--user", `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`, "-e", "HOME=/workspace/private",
+      "--user", containerUser(), "-e", "HOME=/workspace/private",
       '-e', 'OPEN_HARNESS_RUNTIME_ROLE=execution', '-e', 'DISPLAY=', '-e', 'DBUS_SESSION_BUS_ADDRESS=', '-e', 'OPEN_HARNESS_VIRTUAL_DESKTOP=0',
       "-v", `${stateRoot}/agents/${safe}/managed:/run/open-harness:ro`,
       "-v", `${profile}:/home/hermes/.hermes`, "-v", `${privateDir}:/workspace/private`, "-v", `${shared}:/workspace/shared`,
@@ -538,7 +549,7 @@ export function stateSharingAsync(stateRoot: string): Promise<SharingProbe> {
       const dir = join(root, '.mount-probe'), token = randomUUID(); mkdirSync(dir, { recursive: true });
       const canary = `canary-${token}`; writeFileSync(join(dir, canary), token, { mode: 0o644 });
       try {
-        const result = await commandAsync('docker', ['run', '--rm', '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, '-v', `${dir}:/probe:ro`, HERMES_IMAGE, 'cat', `/probe/${canary}`], 60_000);
+        const result = await commandAsync('docker', ['run', '--rm', '--user', containerUser(), '-v', `${dir}:/probe:ro`, HERMES_IMAGE, 'cat', `/probe/${canary}`], 60_000);
         return result.status === 0 && result.stdout.trim() === token ? { ok: true, detail: 'Docker can read the Open Harness data folder.' } : { ok: false, detail: 'Docker cannot read the Open Harness data folder. Add it to Docker file sharing or choose a shared data folder before running work.' };
       } finally { try { unlinkSync(join(dir, canary)); } catch {} }
     } catch { return { ok: false, detail: 'Open Harness could not verify Docker access to its data folder.' }; }
@@ -570,7 +581,7 @@ async function startExecutionContainer(agentId: string, stateRoot: string, compu
   });
   const pinned = requiresFolderVerification(selected) ? pinSelectedFolders(selected.folders) : null;
   try {
-    const signature = containerSignature(selected, await currentImageIdAsync(), stateRoot, teamIds, agentId);
+    const signature = containerSignature(selected, await currentImageIdAsync(), stateRoot, teamIds, agentId, signatureUser());
     let name = names[0], container = await inspectContainerAsync(name);
     if (!container || !ownsContainer(container, safe, stateRoot)) {
       const alternate = await inspectContainerAsync(names[1]);
@@ -591,7 +602,7 @@ async function startExecutionContainer(agentId: string, stateRoot: string, compu
     const profile = `${stateRoot}/agents/${safe}/profile`, privateDir = `${stateRoot}/agents/${safe}/private`, shared = `${stateRoot}/shared`;
     const args = ["--name", name, '--label', 'open-harness.role=execution', '--label', `open-harness.config=${signature}`, '--label', `${MANAGED_LABEL}=1`, '--label', `${STATE_LABEL}=${containerStateKey(stateRoot)}`, "--security-opt", "no-new-privileges",
       "--cap-drop", "ALL", "--pids-limit", "512", "--memory", `${Math.round(selected.resources.memoryMb)}m`, "--cpus", String(selected.resources.cpu), "--add-host", "host.docker.internal:host-gateway",
-      "--user", `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`, "-e", "HOME=/workspace/private",
+      "--user", containerUser(), "-e", "HOME=/workspace/private",
       '-e', 'OPEN_HARNESS_RUNTIME_ROLE=execution', '-e', 'DISPLAY=', '-e', 'DBUS_SESSION_BUS_ADDRESS=', '-e', 'OPEN_HARNESS_VIRTUAL_DESKTOP=0',
       "-v", `${stateRoot}/agents/${safe}/managed:/run/open-harness:ro`,
       "-v", `${profile}:/home/hermes/.hermes`, "-v", `${privateDir}:/workspace/private`, "-v", `${shared}:/workspace/shared`,

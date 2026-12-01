@@ -220,3 +220,18 @@ test('startup scrubs historical terminal payloads and preserves pending credenti
     assert.equal(restarted.command(command.id)?.state, command.state);
   }
 });
+
+test('restart fails queued commands whose run is no longer active, keeping stops and live runs', () => {
+  const db = database(), machines = new Machines(db), pairing = machines.createPairing({ name: 'Runner', platform: 'linux' }, 'https://coordinator.example'), paired = machines.pair({ code: pairing.code });
+  const orphan = machines.enqueue(paired.machineId, 'atlas', 'run', { runId: 'interrupted-run', secret: 'sealed' });
+  const live = machines.enqueue(paired.machineId, 'atlas', 'run', { runId: 'live-run' });
+  const stop = machines.enqueue(paired.machineId, 'atlas', 'stop', { runId: 'interrupted-run' });
+  const probe = machines.enqueue(paired.machineId, 'atlas', 'probe-tools', {});
+  const staleImport = machines.enqueue(paired.machineId, 'atlas', 'import-agent', { transferId: 'failed-transfer' });
+  assert.equal(machines.failOrphanedQueued(runId => runId === 'live-run'), 2);
+  assert.equal(machines.command(staleImport.id)?.state, 'failed');
+  assert.equal(machines.command(orphan.id)?.state, 'failed');
+  assert.match(String((machines.command(orphan.id)?.result as { error?: string })?.error), /coordinator restarted/);
+  for (const kept of [live, stop, probe]) assert.equal(machines.command(kept.id)?.state, 'queued');
+  assert.deepEqual(machines.poll(paired.machineId).map(command => command.id).sort(), [live.id, stop.id, probe.id].sort());
+});

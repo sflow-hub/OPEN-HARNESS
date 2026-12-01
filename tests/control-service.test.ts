@@ -729,3 +729,11 @@ test('revoking a computer ends the run active on it and frees its execution slot
   assert.ok((await request('/v1/health')).activeRuns <= activeBefore - 1, 'the revoked run no longer holds an execution slot');
   assert.equal((await fetch(`${base}/v1/runner/commands`, { headers: runnerHeaders })).status, 401);
 });
+
+test('an oversize request body gets 413, not 400', async () => {
+  const pairing = await request('/v1/machines', { method: 'POST', body: JSON.stringify({ name: 'Oversize body', platform: 'linux' }) });
+  const paired = await request('/v1/runner/pair', { method: 'POST', body: JSON.stringify({ code: pairing.code }) });
+  const headers = { Authorization: `Bearer ${paired.token}`, 'X-Open-Harness-Machine': paired.machineId, 'Content-Type': 'application/json' };
+  const tooLarge = await fetch(`${base}/v1/runner/commands/${crypto.randomUUID()}/events`, { method: 'POST', headers, body: JSON.stringify({ pad: 'x'.repeat(5_000_001) }) });
+  assert.equal(tooLarge.status, 413);
+});

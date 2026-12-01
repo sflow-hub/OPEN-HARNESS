@@ -5031,8 +5031,14 @@ async function execDocker(args2, timeout) {
   const result = await commandAsync("docker", args2, timeout);
   return { code: result.status, stdout: result.stdout, stderr: result.stderr || result.error?.message || "" };
 }
-function containerSignature(selected, imageId, stateRoot2 = "", teamIds = [], agentId = "") {
-  return createHash("sha256").update(JSON.stringify({ role: "execution-v1", ...safeTeamIds(teamIds).length ? { teamIds: safeTeamIds(teamIds) } : {}, ...(selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}, ...agentId.length > 48 ? { agentId } : {}, access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...selected.browserSessionTeamId ? { browserSessionTeamId: selected.browserSessionTeamId, machineId: selected.machineId } : {}, imageId, stateRoot: stateRoot2 && resolve5(stateRoot2), ...requiresFolderVerification(selected) ? { folderStartup: "verified-inert-v1" } : {} })).digest("hex").slice(0, 24);
+function containerUser(ids = { uid: process.getuid?.(), gid: process.getgid?.() }) {
+  return `${ids.uid ?? 1e3}:${ids.gid ?? 1e3}`;
+}
+function signatureUser(user = containerUser()) {
+  return user.split(":").includes("0") ? user : "";
+}
+function containerSignature(selected, imageId, stateRoot2 = "", teamIds = [], agentId = "", user = "") {
+  return createHash("sha256").update(JSON.stringify({ role: "execution-v1", ...safeTeamIds(teamIds).length ? { teamIds: safeTeamIds(teamIds) } : {}, ...(selected.network?.mode ?? DEFAULT_NETWORK.mode) !== DEFAULT_NETWORK.mode || selected.network?.allow.length ? { network: selected.network } : {}, ...agentId.length > 48 ? { agentId } : {}, access: selected.access, folders: selected.folders, desktop: selected.desktop, resources: selected.resources, ...selected.browserSessionTeamId ? { browserSessionTeamId: selected.browserSessionTeamId, machineId: selected.machineId } : {}, imageId, stateRoot: stateRoot2 && resolve5(stateRoot2), ...requiresFolderVerification(selected) ? { folderStartup: "verified-inert-v1" } : {}, ...user ? { user } : {} })).digest("hex").slice(0, 24);
 }
 var imageIdCache = null;
 var MANAGED_LABEL = "open-harness.managed";
@@ -5138,7 +5144,7 @@ function stateSharingAsync(stateRoot2) {
       const canary = `canary-${token}`;
       writeFileSync3(join3(dir, canary), token, { mode: 420 });
       try {
-        const result = await commandAsync("docker", ["run", "--rm", "--user", `${process.getuid?.() ?? 1e3}:${process.getgid?.() ?? 1e3}`, "-v", `${dir}:/probe:ro`, HERMES_IMAGE, "cat", `/probe/${canary}`], 6e4);
+        const result = await commandAsync("docker", ["run", "--rm", "--user", containerUser(), "-v", `${dir}:/probe:ro`, HERMES_IMAGE, "cat", `/probe/${canary}`], 6e4);
         return result.status === 0 && result.stdout.trim() === token ? { ok: true, detail: "Docker can read the Open Harness data folder." } : { ok: false, detail: "Docker cannot read the Open Harness data folder. Add it to Docker file sharing or choose a shared data folder before running work." };
       } finally {
         try {
@@ -5176,7 +5182,7 @@ async function startExecutionContainer(agentId, stateRoot2, computer, fresh = fa
   });
   const pinned = requiresFolderVerification(selected) ? pinSelectedFolders(selected.folders) : null;
   try {
-    const signature2 = containerSignature(selected, await currentImageIdAsync(), stateRoot2, teamIds, agentId);
+    const signature2 = containerSignature(selected, await currentImageIdAsync(), stateRoot2, teamIds, agentId, signatureUser());
     let name = names[0], container = await inspectContainerAsync(name);
     if (!container || !ownsContainer(container, safe, stateRoot2)) {
       const alternate = await inspectContainerAsync(names[1]);
@@ -5222,7 +5228,7 @@ async function startExecutionContainer(agentId, stateRoot2, computer, fresh = fa
       "--add-host",
       "host.docker.internal:host-gateway",
       "--user",
-      `${process.getuid?.() || 1e3}:${process.getgid?.() || 1e3}`,
+      containerUser(),
       "-e",
       "HOME=/workspace/private",
       "-e",
@@ -5436,7 +5442,7 @@ function desktopContainerArguments(agentId, stateRoot2, computer, imageId) {
     "--cpus",
     "1",
     "--user",
-    `${process.getuid?.() || 1e3}:${process.getgid?.() || 1e3}`,
+    containerUser(),
     "-e",
     "OPEN_HARNESS_RUNTIME_ROLE=desktop",
     "-e",
@@ -7354,15 +7360,24 @@ if (args.has("once")) {
   process.exit(0);
 }
 var headers = { Authorization: `Bearer ${credentials.token}`, "X-Open-Harness-Machine": credentials.machineId, "Content-Type": "application/json" };
+var PermanentDeliveryError = class extends Error {
+};
+var permanentStatus = (status) => status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status);
 async function request(path2, init = {}, retry = false) {
   for (; ; ) {
     try {
       const response = await fetch(credentials.coordinator + path2, { ...init, signal: init.signal || AbortSignal.timeout(35e3), headers: { ...headers, ...init.headers } });
-      const value = await readRunnerResponse(response);
-      if (!response.ok) throw new Error(value.error || `Coordinator returned HTTP ${response.status}.`);
+      const value = await readRunnerResponse(response).catch((error) => {
+        if (response.ok) throw error;
+        return {};
+      });
+      if (!response.ok) {
+        const message = value?.error || `Coordinator returned HTTP ${response.status}.`;
+        throw permanentStatus(response.status) ? new PermanentDeliveryError(message) : new Error(message);
+      }
       return value;
     } catch (error) {
-      if (!retry) throw error;
+      if (!retry || error instanceof PermanentDeliveryError) throw error;
       await new Promise((resolve8) => setTimeout(resolve8, 2e3));
     }
   }
@@ -7412,22 +7427,44 @@ for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => v
 async function deliver(record2) {
   const file = join11(spool, `${record2.id}.json`);
   if (!existsSync8(file)) writeFileSync8(file, JSON.stringify(record2), { mode: 384 });
-  await request(record2.path, { method: "POST", body: JSON.stringify(record2.body) }, true);
+  try {
+    await request(record2.path, { method: "POST", body: JSON.stringify(record2.body) }, true);
+  } catch (error) {
+    if (error instanceof PermanentDeliveryError && existsSync8(file)) unlinkSync5(file);
+    throw error;
+  }
   if (existsSync8(file)) unlinkSync5(file);
 }
 async function flushSpool() {
   for (const name of readdirSync5(spool).filter((name2) => name2.endsWith(".json"))) {
+    let record2;
     try {
-      await deliver(JSON.parse(readFileSync8(join11(spool, name), "utf8")));
-    } catch {
+      record2 = JSON.parse(readFileSync8(join11(spool, name), "utf8"));
+      await deliver(record2);
+    } catch (error) {
+      if (record2 && error instanceof PermanentDeliveryError && record2.path.endsWith("/complete") && !record2.body?.error) await deliver({ ...record2, body: { error: `The coordinator rejected this result: ${error.message}` } }).catch(() => {
+      });
     }
   }
 }
 async function emit(command2, event) {
   const eventId = crypto.randomUUID();
-  await deliver({ id: eventId, path: `/v1/runner/commands/${command2.id}/events`, body: { eventId, runId: command2.payload.runId, event } });
+  try {
+    await deliver({ id: eventId, path: `/v1/runner/commands/${command2.id}/events`, body: { eventId, runId: command2.payload.runId, event } });
+  } catch (error) {
+    if (!(error instanceof PermanentDeliveryError)) throw error;
+    console.error(`Coordinator rejected an event for ${command2.id}: ${error.message}`);
+  }
 }
 async function finish(command2, result, error) {
+  try {
+    await finishOnce(command2, result, error);
+  } catch (failure3) {
+    if (!(failure3 instanceof PermanentDeliveryError) || !error) throw failure3;
+    console.error(`Coordinator rejected the failure report for ${command2.id}: ${failure3.message}`);
+  }
+}
+async function finishOnce(command2, result, error) {
   await deliver({ id: `complete-${command2.id}`, path: `/v1/runner/commands/${command2.id}/complete`, body: error ? { error: error instanceof Error ? error.message : String(error) } : { result } });
 }
 async function openDispatchedSecrets(sealed) {
@@ -7491,7 +7528,12 @@ async function run(command2) {
     blockedAgents.add(profile.id);
     failure3 = new Error(`Agent cleanup could not be confirmed. Further work is blocked until it is stopped: ${error instanceof Error ? error.message : error}`);
   }
-  await finish(command2, result, failure3);
+  try {
+    await finish(command2, result, failure3);
+  } catch (error) {
+    if (!(error instanceof PermanentDeliveryError) || failure3) throw error;
+    await finish(command2, void 0, error);
+  }
 }
 function transferBinding(command2) {
   return { transferId: String(command2.payload.transferId || ""), agentId: command2.agentId, sourceMachineId: String(command2.payload.sourceMachineId || ""), destinationMachineId: String(command2.payload.destinationMachineId || "") };

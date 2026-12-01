@@ -116,6 +116,7 @@ const conversations = new Conversations(store.db, profiles, teams);
 const messaging = new Messaging(store, conversations, input => { if (input.sourceRunId) { assertRecoveryReviewed(input.sourceRunId); return actorContext.run(workspaceIdentity.runActor(input.sourceRunId), () => createRun(input)); } return createRun(input); });
 const tasks = new TaskStore(store.db);
 const machines = new Machines(store.db);
+machines.failOrphanedQueued(runId => ['queued', 'running', 'waiting_approval', 'waiting_input'].includes(store.getRun(runId)?.state || ''));
 const delivery = new DeliverySignals();
 machines.onCommand = machineId => delivery.notify(`runner:${machineId}`);
 const runnerDesktop = new RunnerDesktop(machineId => delivery.notify(`runner:${machineId}`));
@@ -323,8 +324,16 @@ function allowedOrigin(origin?: string) { return origin && /^https?:\/\/(localho
 // because from the browser's point of view the request is same-origin. The one thing it
 // cannot forge is the Host header, which still carries the attacker's own name.
 function loopbackHost(host?: string) { return Boolean(host && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)); }
+class RequestTooLargeError extends Error { status = 413; }
 async function body(req: IncomingMessage, limit = 5_000_000) {
-  let text = ""; for await (const chunk of req) { text += chunk; if (text.length > limit) throw new Error("Request too large."); }
+  // Past the limit, keep reading (discarding) up to as much again before giving up, so the
+  // 413 normally reaches the client instead of a reset socket it would retry.
+  let text = "", over = 0;
+  for await (const chunk of req) {
+    if (over) { over += chunk.length; if (over > limit) break; continue; }
+    text += chunk; if (text.length > limit) { over = text.length - limit; text = ""; }
+  }
+  if (over) throw new RequestTooLargeError("Request too large.");
   return text ? JSON.parse(text) : {};
 }
 function authenticated(req: IncomingMessage) {
@@ -563,8 +572,19 @@ async function recoverRuns() {
   recovering = false;
 }
 
-async function waitRunnerCommand(commandId: string) {
-  for (;;) { const command = machines.command(commandId); if (!command) throw new Error('Transfer command disappeared.'); if (command.state === 'completed') return command.result; if (command.state === 'failed') throw new Error(String((command.result as { error?: string } | null)?.error || 'Runner transfer command failed.')); if (shuttingDown) throw new Error('The coordinator is stopping.'); await delivery.wait(`command:${commandId}`, () => machines.command(commandId), value => !value || ['completed', 'failed'].includes(value.state), { waitMs: 25_000 }); }
+// Bounded: an offline or wedged runner used to hold a transfer (and the agent's runs, edits
+// and deletion) forever. On the deadline the command is failed so a late runner cannot run it.
+const RUNNER_COMMAND_DEADLINE_MS = 30 * 60_000;
+function runnerOnline(machineId: string) { try { return machines.get(machineId).status === 'online'; } catch { return false; } }
+async function waitRunnerCommand(commandId: string, deadlineMs = RUNNER_COMMAND_DEADLINE_MS) {
+  const deadline = Date.now() + deadlineMs;
+  for (;;) {
+    const command = machines.command(commandId); if (!command) throw new Error('Transfer command disappeared.'); if (command.state === 'completed') return command.result; if (command.state === 'failed') throw new Error(String((command.result as { error?: string } | null)?.error || 'Runner transfer command failed.')); if (shuttingDown) throw new Error('The coordinator is stopping.');
+    // A leased command on a computer that is still checking in is being worked on; failing it
+    // would let the runner finish (e.g. write an import) after the transfer was reported failed.
+    if (Date.now() >= deadline && (command.state === 'queued' || !runnerOnline(command.machineId))) { const error = `The computer did not finish this step within ${Math.round(deadlineMs / 60_000)} minutes. Check that it is online and try again.`; machines.finish(command.machineId, commandId, { error, timedOut: true }, true); throw new Error(error); }
+    await delivery.wait(`command:${commandId}`, () => machines.command(commandId), value => !value || ['completed', 'failed'].includes(value.state), { waitMs: 25_000 });
+  }
 }
 async function performTransfer(transfer: { id: string; agentId: string; sourceMachineId: string; destinationMachineId: string; pendingProfile?: AgentProfile }) {
   try {
@@ -1958,7 +1978,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     }
     if (req.method === "POST" && url.pathname === "/internal/schedule") { if (!internalAllowed(internalAgent, ROUTINE_TOOL, String(req.headers["x-open-harness-run"] || ""))) return json(res, 403, { error: "Scheduling is disabled for this run." }); const routine = saveRoutine(store.db, { ...await body(req), agentId: internalAgent }, new Date(), undefined, true); store.db.prepare('INSERT INTO schedule_actors VALUES(?,?)').run(routine.id,workspaceIdentity.actor().id); return json(res, 201, routine); }
     return json(res, 404, { error: "Not found." });
-  } catch (error) { if (res.destroyed) return; return json(res, error instanceof SafeFsError ? safeFsErrorStatus(error.code) : error instanceof ConversationError || error instanceof ProfileError || error instanceof TaskError || error instanceof TeamError || error instanceof MachineError || error instanceof CredentialError || error instanceof GroupChatError || error instanceof OutcomeError || error instanceof DeliveryError || error instanceof ProductError ? error.status : 400, { error: error instanceof Error ? error.message : "Request failed." }); }
+  } catch (error) { if (res.destroyed) return; return json(res, error instanceof SafeFsError ? safeFsErrorStatus(error.code) : error instanceof RequestTooLargeError ? error.status : error instanceof ConversationError || error instanceof ProfileError || error instanceof TaskError || error instanceof TeamError || error instanceof MachineError || error instanceof CredentialError || error instanceof GroupChatError || error instanceof OutcomeError || error instanceof DeliveryError || error instanceof ProductError ? error.status : 400, { error: error instanceof Error ? error.message : "Request failed." }); }
   finally {
     if (probingAgent) {
       const gateway = gateways.get(probingAgent);
