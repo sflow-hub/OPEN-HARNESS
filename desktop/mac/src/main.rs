@@ -32,6 +32,7 @@ struct Supervised {
 
 struct RuntimeState {
     processes: Mutex<Vec<Supervised>>,
+    quitting: AtomicBool,
     port: Mutex<u16>,
 }
 
@@ -195,6 +196,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(RuntimeState {
             processes: Mutex::new(Vec::new()),
+            quitting: AtomicBool::new(false),
             port: Mutex::new(0),
         })
         .setup(|app| {
@@ -388,9 +390,31 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build Open Harness desktop");
-    app.run(|handle, event| {
-        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-            stop_runtime(handle);
+    app.run(|handle, event| match event {
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            api.prevent_exit();
+            if !handle
+                .state::<RuntimeState>()
+                .quitting
+                .swap(true, Ordering::SeqCst)
+            {
+                let handle = handle.clone();
+                thread::spawn(move || {
+                    stop_runtime(&handle);
+                    handle.exit(0);
+                });
+            }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
+        RunEvent::Exit => stop_runtime(handle),
+        _ => {}
     });
 }

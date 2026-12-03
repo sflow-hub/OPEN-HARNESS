@@ -176,7 +176,7 @@ static BOOL validOrigin(id raw) {
     if (self.loadError != errSecSuccess)
         [self loadIdentity];
     if (!self.saved) {
-        reply(nil, @"Unlock the phone to read its pairing identity.");
+        reply(@{@"connected": @NO, @"mode": @"paired", @"state": self.loadError == errSecDecode ? @"unreadable" : @"locked"}, nil);
         return;
     }
     NSString *invite = self.saved[@"invite"];

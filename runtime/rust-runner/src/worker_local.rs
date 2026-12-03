@@ -578,10 +578,13 @@ pub async fn desktop_login(root: &Path, agent: &str) -> Result<()> {
         },
     )
     .await?;
+    let mut opened = false;
     loop {
         match receive(&mut reader, REPLY_LIMIT).await? {
             Reply::Progress(notice) => {
-                let url = login_start_url(&notice).context("Missing local sign-in page.")?;
+                let Some(url) = login_start_url(&notice).filter(|_| !opened) else {
+                    continue;
+                };
                 let opener = if cfg!(target_os = "macos") {
                     "/usr/bin/open"
                 } else {
@@ -596,6 +599,7 @@ pub async fn desktop_login(root: &Path, agent: &str) -> Result<()> {
                     .status()
                     .await?;
                 ensure!(status.success(), "Could not open the sign-in browser.");
+                opened = true;
             }
             Reply::Result(state) => {
                 ensure!(state["state"] == "connected", "Sign-in did not complete.");

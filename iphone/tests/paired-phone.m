@@ -182,11 +182,7 @@ int main(void) {
         keyLocked = YES;
         PairedPhone *locked = [PairedPhone new];
         check(locked.remembered, @"locked identity treated as existing");
-        invoke(
-            ^(OHReply reply) {
-              [locked session:reply];
-            },
-            @"unlock");
+        check([session(locked)[@"state"] isEqual:@"locked"], @"locked grant stays in the recoverable pairing screen");
         keyLocked = NO;
         check([session(locked)[@"state"] isEqual:@"paired"], @"unlock reload");
         for (NSDictionary *m in @[

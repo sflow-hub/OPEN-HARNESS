@@ -424,6 +424,8 @@
       unknown: "The desktop has no active pairing for this phone. Forget it to scan a new invitation.",
       capacity: "The desktop has reached its phone limit. Revoke an unused phone on the desktop to continue.",
       expired: "This pairing invitation has expired. Forget it, then generate a new code on the desktop.",
+      locked: "Unlock the iPhone to reconnect to your desktop.",
+      unreadable: "The saved pairing could not be read. Forget this desktop, then scan a new code.",
       offline: "Waiting for the desktop. Keep Open Harness running and Remote Access enabled.",
       unavailable: "Remote Access is unavailable on this desktop."
     };

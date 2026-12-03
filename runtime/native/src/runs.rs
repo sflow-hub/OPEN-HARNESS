@@ -448,26 +448,26 @@ pub fn pump(app: &App) -> Result<()> {
             let sealed = machines::seal(&tx, machine, &secrets)?;
             let token = agent_token(app, agent, key)?;
             let turns = conversation_turns(&tx, &run)?;
-            let prior = &turns[..turns
-                .iter()
-                .position(|t| t["id"] == key)
-                .context("Conversation turn missing.")?];
+            let prior = &turns[..turns.iter().position(|t| t["id"] == key).unwrap_or(0)];
             let mut prompt = run["prompt"].clone();
             let mut session = Value::Null;
             if snapshot["modelAuth"] == "chatgpt-plan" && capabilities["conversationResume"] == true
             {
-                let first = turns[0]["id"].as_str().context("Missing first turn.")?;
+                let first = turns
+                    .first()
+                    .and_then(|turn| turn["id"].as_str())
+                    .unwrap_or(key);
                 let previous_thread = if let Some(last) = prior.last() {
                     tx.query_row(
                         "SELECT json_extract(e.payload_json,'$.threadId') FROM events e JOIN native_run_bindings b ON b.run_id=e.run_id WHERE e.run_id=? AND b.machine_id=? AND e.type='gateway.ready' AND json_extract(e.payload_json,'$.savedSession')=1 ORDER BY e.seq DESC LIMIT 1",
-                        params![last["id"].as_str(),machine], |r| r.get::<_,String>(0)
-                    ).optional()?
+                        params![last["id"].as_str(),machine], |r| r.get::<_,Option<String>>(0)
+                    ).optional()?.flatten()
                 } else {
                     None
                 };
                 session = json!({"key":first,"thread":previous_thread});
             }
-            if !prior.is_empty() && session["thread"].is_null() {
+            if !prior.is_empty() {
                 // Older workers and pre-upgrade threads can recover their visible dialogue.
                 let mut history = Vec::new();
                 let mut bytes = 0;
@@ -489,11 +489,16 @@ pub fn pump(app: &App) -> Result<()> {
                     history.push(pair);
                 }
                 history.reverse();
-                prompt = json!(format!(
+                let recovery_prompt = json!(format!(
                     "Previous conversation (oldest first):\n{}\n\nCurrent user message:\n{}",
                     history.join("\n"),
                     run["prompt"].as_str().unwrap_or_default()
                 ));
+                if session["thread"].is_null() {
+                    prompt = recovery_prompt;
+                } else {
+                    session["recoveryPrompt"] = recovery_prompt;
+                }
             }
             let cmd = machines::enqueue(
                 &tx,

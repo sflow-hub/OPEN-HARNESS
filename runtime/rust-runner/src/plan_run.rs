@@ -140,7 +140,7 @@ pub(crate) async fn run(
                 model,
                 prompt,
                 &token,
-                (saved, resume),
+                (saved, resume, session["recoveryPrompt"].as_str()),
                 |mut event| {
                     if event["type"] == "message.delta" {
                         let safe = stream_text(
@@ -282,18 +282,43 @@ fn interrupted() -> anyhow::Error {
     Interrupted("Codex stopped before confirming the turn. Inspect the agent workspace before submitting another run.".into()).into()
 }
 
+fn thread_request(
+    id: i64,
+    model: &str,
+    token: &str,
+    persistent: bool,
+    resume: Option<&str>,
+) -> Value {
+    // The pinned provider supports an in-memory bearer override. Deliver it only
+    // over this pipe, outside argv, process environments, and the persistent workspace.
+    let mut params = json!({
+        "model":model,"modelProvider":"openai_chatgpt_plan","cwd":"/workspace/shared",
+        "approvalPolicy":"never","sandbox":"danger-full-access",
+        "config":{"model_providers.openai_chatgpt_plan.experimental_bearer_token":token}
+    });
+    let method = if let Some(id) = resume {
+        params["threadId"] = id.into();
+        "thread/resume"
+    } else {
+        params["ephemeral"] = (!persistent).into();
+        "thread/start"
+    };
+    json!({"id":id,"method":method,"params":params})
+}
+
 async fn conversation(
     mut input: impl AsyncWrite + Unpin,
     stdout: impl AsyncRead + Unpin,
     model: &str,
     prompt: &str,
     token: &str,
-    session: (bool, Option<&str>),
+    session: (bool, Option<&str>, Option<&str>),
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<Value> {
     let mut output = BufReader::new(stdout);
     send(&mut input,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"open_harness","title":"Open Harness","version":env!("CARGO_PKG_VERSION")}}})).await?;
     let mut expected = 1;
+    let mut recovered = false;
     let mut thread = String::new();
     let mut turn = String::new();
     let mut text = String::new();
@@ -319,10 +344,30 @@ async fn conversation(
         }
         if method.is_empty() {
             ensure!(
-                msg["id"].as_i64() == Some(expected) && expected <= 3,
+                msg["id"].as_i64()
+                    == Some(if recovered && expected == 2 {
+                        4
+                    } else {
+                        expected
+                    })
+                    && expected <= 3,
                 "Unexpected Codex response."
             );
             if let Some(error) = msg.get("error") {
+                let reason = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+                if expected == 2
+                    && !recovered
+                    && session.1.is_some()
+                    && session.2.is_some()
+                    && (reason.contains("no rollout found")
+                        || reason.contains("thread not found")
+                        || reason.contains("unknown thread"))
+                {
+                    // The rejected resume precedes turn/start. A missing rollout can be recovered without replaying work.
+                    recovered = true;
+                    send(&mut input, thread_request(4, model, token, session.0, None)).await?;
+                    continue;
+                }
                 return Err(provider_error(error));
             }
             let result = msg
@@ -331,21 +376,11 @@ async fn conversation(
             match expected {
                 1 => {
                     send(&mut input, json!({"method":"initialized","params":{}})).await?;
-                    // The pinned provider supports an in-memory bearer override. Deliver it only
-                    // over this pipe, outside argv, process environments, and the persistent workspace.
-                    let mut params = json!({
-                        "model":model,"modelProvider":"openai_chatgpt_plan","cwd":"/workspace/shared",
-                        "approvalPolicy":"never","sandbox":"danger-full-access",
-                        "config":{"model_providers.openai_chatgpt_plan.experimental_bearer_token":token}
-                    });
-                    let method = if let Some(id) = session.1 {
-                        params["threadId"] = id.into();
-                        "thread/resume"
-                    } else {
-                        params["ephemeral"] = (!session.0).into();
-                        "thread/start"
-                    };
-                    send(&mut input, json!({"id":2,"method":method,"params":params})).await?;
+                    send(
+                        &mut input,
+                        thread_request(2, model, token, session.0, session.1),
+                    )
+                    .await?;
                 }
                 2 => {
                     thread = result
@@ -357,7 +392,7 @@ async fn conversation(
                     emit(
                         json!({"type":"gateway.ready","payload":{"harness":"codex","threadId":thread}}),
                     )?;
-                    send(&mut input,json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":prompt}]}})).await.map_err(|_|interrupted())?;
+                    send(&mut input,json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":if recovered {session.2.unwrap_or(prompt)} else {prompt}}]}})).await.map_err(|_|interrupted())?;
                 }
                 3 => {
                     let id = result
@@ -480,7 +515,7 @@ mod tests {
                 "model",
                 "question",
                 "test-sentinel",
-                (false, None),
+                (false, None, None),
                 |event| {
                     events.push(event);
                     Ok(())
@@ -522,6 +557,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_rollout_falls_back_before_sending_any_turn() {
+        let responses = b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"error\":{\"message\":\"no rollout found for thread\"}}\n{\"id\":4,\"result\":{\"thread\":{\"id\":\"new\"}}}\n";
+        let mut requests = Vec::new();
+        let _ = conversation(
+            &mut requests,
+            &responses[..],
+            "model",
+            "reply",
+            "token",
+            (true, Some("old"), Some("saved dialogue and reply")),
+            |_| Ok(()),
+        )
+        .await;
+        let lines: Vec<Value> = String::from_utf8(requests)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let turns: Vec<_> = lines
+            .iter()
+            .filter(|r| r["method"] == "turn/start")
+            .collect();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].pointer("/params/input/0/text").unwrap(),
+            "saved dialogue and reply"
+        );
+    }
+
+    #[tokio::test]
     async fn unconfirmed_turn_is_interrupted_without_replaying_the_prompt() {
         let responses=b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{\"thread\":{\"id\":\"t\"}}}\n{\"id\":3,\"result\":{\"turn\":{\"id\":\"v\"}}}\n";
         let mut requests = Vec::new();
@@ -531,7 +596,7 @@ mod tests {
             "model",
             "only-once",
             "test-token",
-            (false, None),
+            (false, None, None),
             |_| Ok(()),
         )
         .await
