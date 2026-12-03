@@ -1,5 +1,11 @@
 # Open Harness
 
+## Start here on Mac and iPhone
+
+The Mac hosts your workspace. The setup wizard prepares your first Codex assistant, connects your ChatGPT account, and pairs your iPhone with a QR code. Start with the [Mac and iPhone setup guide](docs/MAC_IPHONE_SETUP.md). It explains how to find the signed Mac download and matching TestFlight invitation when the beta is released.
+
+
+
 ## Native headless application
 
 Open Harness is a local-first workspace for named agents. One Rust executable serves the operator dashboard and HTTP API, schedules jobs in SQLite, and supervises a headless worker. You can create agents, submit work, follow results, and administer the service entirely from the command line. Closing the dashboard or terminal leaves submitted work with the coordinator.

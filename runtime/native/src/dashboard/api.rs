@@ -46,6 +46,7 @@ pub fn valid_scope(s: &str) -> bool {
 
 /// Whitelisted coordinator calls. Path IDs are validated before formatting.
 pub enum Call<'a> {
+    StartContainerEngine,
     Agents,
     CreateAgent,
     AgentProfile(&'a str),
@@ -190,11 +191,16 @@ fn route(call: &Call<'_>) -> Result<(Method, String), String> {
         Call::TransferAgent(a) => (Method::POST, format!("/v1/agents/{}/transfer", id(a)?)),
         Call::WorkspaceModel => (Method::GET, "/v1/workspace/model".into()),
         Call::SaveWorkspaceModel => (Method::PUT, "/v1/workspace/model".into()),
+        Call::StartContainerEngine => (Method::POST, "/v1/onboarding/action".into()),
         Call::Runs => (Method::GET, "/v1/runs".into()),
         Call::CreateRun => (Method::POST, "/v1/runs".into()),
         Call::RunEvents(a, after) => (
             Method::GET,
-            format!("/v1/runs/{}/events?after={}", id(a)?, after),
+            format!(
+                "/v1/runs/{}/events?conversation=true&after={}",
+                id(a)?,
+                after
+            ),
         ),
         Call::StopRun(a) => (Method::POST, format!("/v1/runs/{}/stop", id(a)?)),
         Call::StopAllRuns => (Method::POST, "/v1/runs/stop-all".into()),
@@ -262,6 +268,7 @@ fn assert_whitelisted(method: &Method, path_and_query: &str) -> Result<(), Strin
         | ("GET", "/v1/workspace/model")
         | ("PUT", "/v1/workspace/model")
         | ("GET", "/v1/harnesses")
+        | ("POST", "/v1/onboarding/action")
         | ("GET", "/v1/runs")
         | ("POST", "/v1/runs")
         | ("POST", "/v1/runs/stop-all")

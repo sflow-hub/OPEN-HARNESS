@@ -9,15 +9,17 @@ mod html;
 mod jobs;
 mod machines;
 mod memory;
+mod phone;
 mod profile;
 mod routines;
+mod setup;
 mod skills;
 mod teams;
 
 use crate::App;
 use axum::{
     Form, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::HeaderMap,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -28,8 +30,19 @@ use std::net::SocketAddr;
 pub fn router() -> Router<App> {
     Router::new()
         .route("/", get(entry).post(sign_in))
+        .route(
+            "/assets/conversation.js",
+            get(|| async {
+                html::asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("dashboard/conversation.js"),
+                )
+            }),
+        )
+        .merge(phone::router())
         .route("/assets/dashboard.css", get(css))
         .route("/ui/signout", post(sign_out))
+        .route("/ui/setup", get(setup::get).post(setup::action))
         .route("/ui/agents", get(agents::get))
         .route("/ui/agents/create", post(agents::create))
         .route("/ui/agents/select", post(agents::select))
@@ -99,16 +112,24 @@ async fn css() -> impl IntoResponse {
 async fn entry(
     State(app): State<App>,
     headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Response {
+    let landing = if query.get("setup").is_some_and(|v| v == "auto")
+        && setup::landing(&app, &headers, addr)
+    {
+        "/ui/setup"
+    } else {
+        "/ui/agents"
+    };
     if auth::session_from(&app, &headers).is_some() {
-        return Redirect::to("/ui/agents").into_response();
+        return Redirect::to(landing).into_response();
     }
     let can_auto = auth::loopback_peer(Some(addr)) && auth::loopback_host(&headers);
     if can_auto {
         let session = auth::new_session("");
         match auth::set_cookie_header(&app, &session) {
-            Ok(cookie) => return html::redirect_with_cookie("/ui/agents", cookie),
+            Ok(cookie) => return html::redirect_with_cookie(landing, cookie),
             Err(e) => {
                 return html::sign_in(Some((e, "error".into())), true).into_response();
             }

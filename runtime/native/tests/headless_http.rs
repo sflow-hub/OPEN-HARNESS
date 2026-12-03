@@ -1332,3 +1332,185 @@ async fn codex_plan_worker_cli_and_routine_use_same_profile_and_never_send_an_ap
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn desktop_setup_resumes_the_same_agent_and_test_conversation() -> Result<()> {
+    let mut service = Service::launch().await?;
+    let browser = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let entry = browser
+        .get(format!("{}/?setup=auto", service.url))
+        .send()
+        .await?;
+    assert_eq!(entry.headers()["location"], "/ui/setup");
+    let cookie = entry.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let setup_url = format!("{}/ui/setup", service.url);
+    let setup = || browser.get(&setup_url).header("Cookie", &cookie);
+    let html = setup().send().await?.text().await?;
+    assert!(html.contains("Create assistant"), "{html}");
+    let csrf = html
+        .split_once("name=\"csrf\" value=\"")
+        .context("CSRF field")?
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let step = |name: &str| {
+        browser
+            .post(&setup_url)
+            .header("Cookie", &cookie)
+            .form(&[("csrf", csrf), ("step", name)])
+    };
+    assert_eq!(
+        browser.get(&setup_url).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        step("create")
+            .header("Origin", "https://other.example")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        step("create")
+            .header("X-Forwarded-Host", "workspace.example")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        browser
+            .post(&setup_url)
+            .header("Cookie", &cookie)
+            .form(&[("csrf", "wrong"), ("step", "create")])
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (first, retry) = tokio::try_join!(step("create").send(), step("create").send())?;
+    for response in [first, retry] {
+        assert_eq!(response.headers()["location"], "/ui/setup");
+    }
+    let until = Instant::now() + LIMIT;
+    loop {
+        let html = setup().send().await?.text().await?;
+        if html.contains("Codex is ready on this Mac") && html.contains("Connect ChatGPT") {
+            break;
+        }
+        ensure!(
+            Instant::now() < until,
+            "Codex installation did not finish: {html}"
+        );
+        sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        step("test").send().await?.headers()["location"]
+            .to_str()?
+            .contains("k=err")
+    );
+    // The provider callback has its own offline protocol test. Represent its published
+    // status in this isolated database without creating or reading account credentials.
+    let agent: String = {
+        let db = rusqlite::Connection::open(service.state.join("state.db"))?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM agent_profiles", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            db.execute("UPDATE worker_plan_bindings SET auth_state='connected'", [])?,
+            1
+        );
+        db.query_row("SELECT agent_id FROM desktop_setup", [], |r| r.get(0))?
+    };
+    let (first, retry) = tokio::try_join!(step("test").send(), step("test").send())?;
+    for response in [first, retry] {
+        assert_eq!(response.headers()["location"], "/ui/setup");
+    }
+    let db = rusqlite::Connection::open(service.state.join("state.db"))?;
+    let run: String = db.query_row("SELECT test_run FROM desktop_setup", [], |r| r.get(0))?;
+    wait_state(&service, &browser, &run, "completed").await?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs WHERE agent_id=?", [agent], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    drop(db);
+    service.stop().await?;
+    service.open().await?;
+    let reopened = browser
+        .get(format!("{}/?setup=auto", service.url))
+        .header("Cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(reopened.headers()["location"], "/ui/agents");
+    let html = browser
+        .get(format!("{}/ui/setup", service.url))
+        .header("Cookie", cookie)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        html.contains(&format!("/ui/jobs/{run}")) && html.contains("Connect my iPhone"),
+        "{html}"
+    );
+    service.stop().await
+}
+
+#[tokio::test]
+async fn replies_share_history_and_reject_a_stale_device() -> Result<()> {
+    let mut service = Service::launch().await?;
+    let desktop = client()?;
+    let phone = client()?;
+    add_agents(&service, &desktop).await?;
+    let agent = HARNESSES[0].0;
+    let first = submit(&service, &desktop, agent, "First turn").await?;
+    let original = wait_state(&service, &desktop, &first, "completed").await?;
+    let reply = json!({"agentId":agent,"prompt":"Second turn","replyToRunId":first});
+    let second = checked(
+        service
+            .operator(&phone, Method::POST, "/v1/runs")
+            .json(&reply),
+    )
+    .await?;
+    assert_eq!(original["conversation_id"], second["conversation_id"]);
+    assert!(
+        !service
+            .operator(&desktop, Method::POST, "/v1/runs")
+            .json(&reply)
+            .send()
+            .await?
+            .status()
+            .is_success()
+    );
+    let key = field(&second, "id")?;
+    wait_state(&service, &phone, key, "completed").await?;
+    service.stop().await?;
+    service.open().await?;
+    let snapshot = checked(service.operator(
+        &desktop,
+        Method::GET,
+        &format!("/v1/runs/{key}/events?conversation=true"),
+    ))
+    .await?;
+    assert_eq!(snapshot["turns"][0]["id"], first);
+    assert_eq!(snapshot["turns"][1]["id"], key);
+    assert_eq!(snapshot["turns"][0]["result"], original["result"]);
+    service.stop().await
+}

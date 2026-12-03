@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'"
+    />
+    <title>Open Harness</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <div id="harness-remote">
+      <article class="hr-phone hr-off" aria-label="Open Harness mobile app">
+        <header class="hr-header">
+          <div class="hr-brand">
+            <span class="hr-logo" aria-hidden="true"><b></b><b></b><b></b></span>
+            Open Harness
+          </div>
+          <button
+            type="button"
+            data-act="connection"
+            class="hr-connection"
+            aria-label="Connection, offline"
+          >
+            <span class="hr-dot" aria-hidden="true"></span>
+            <span data-signal>Offline</span>
+          </button>
+        </header>
+        <main class="hr-main" data-screen></main>
+        <nav class="hr-nav hr-hidden" aria-label="Main navigation">
+          <button type="button" data-tab="workspace">
+            <svg class="hr-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65">
+              <rect x="3" y="3" width="7" height="9" rx="1"></rect>
+              <rect x="14" y="3" width="7" height="5" rx="1"></rect>
+              <rect x="14" y="12" width="7" height="9" rx="1"></rect>
+              <rect x="3" y="16" width="7" height="5" rx="1"></rect>
+            </svg>
+            Workspace
+          </button>
+          <button type="button" data-tab="agents">
+            <svg class="hr-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+              <circle cx="9" cy="7" r="4"></circle>
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+            </svg>
+            Agents
+          </button>
+          <button type="button" data-tab="activity">
+            <svg class="hr-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65">
+              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7"></path>
+              <line x1="16" x2="22" y1="5" y2="5"></line>
+              <line x1="19" x2="19" y1="2" y2="8"></line>
+              <path d="M10 12h4"></path>
+              <path d="M10 16h7"></path>
+            </svg>
+            Activity
+          </button>
+        </nav>
+        <div class="hr-sr" role="status" aria-live="polite"></div>
+      </article>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

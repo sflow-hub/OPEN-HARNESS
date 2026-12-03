@@ -350,6 +350,12 @@ pub async fn serve(path: &Path, bind: IpAddr, port: u16) -> Result<()> {
             .into_future(),
         );
     }
+    let phone_app = app.clone();
+    let phone_listener = tokio::spawn(async move {
+        if let Err(e) = crate::phone_https::listen(phone_app).await {
+            eprintln!("Phone listener unavailable: {e}");
+        }
+    });
     let worker = tokio::spawn(worker_loop(app.clone(), done.clone()));
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -370,6 +376,7 @@ pub async fn serve(path: &Path, bind: IpAddr, port: u16) -> Result<()> {
     }
     app.shutdown.send_replace(true);
     worker.await?;
+    phone_listener.await?;
     http_end.send_replace(true);
     while let Some(result) = servers.join_next().await {
         result??;

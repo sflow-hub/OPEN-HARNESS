@@ -16,6 +16,13 @@ pub fn router() -> Router<App> {
 }
 pub fn init(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_onboarding(id INTEGER PRIMARY KEY CHECK(id=1), action TEXT NOT NULL,state TEXT NOT NULL,message TEXT,updated_at TEXT NOT NULL)")?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS desktop_setup (
+        id INTEGER PRIMARY KEY CHECK(id=1), agent_id TEXT NOT NULL,
+        login_state TEXT NOT NULL DEFAULT 'idle', test_run TEXT
+    );
+    UPDATE desktop_setup SET login_state='interrupted' WHERE login_state='pending'",
+    )?;
     db.execute("UPDATE native_onboarding SET state='failed',message='The coordinator restarted during setup. Retry the setup step.',updated_at=? WHERE state='running'",[now()])?;
     Ok(())
 }
@@ -43,14 +50,17 @@ async fn start_engine() -> anyhow::Result<()> {
     if mock_mode() {
         return Ok(());
     }
-    let (cmd, args) = if cfg!(target_os = "macos") {
-        ("docker", vec!["desktop", "start"])
-    } else {
-        (
-            "systemctl",
-            vec!["--user", "--no-ask-password", "start", "docker.service"],
-        )
-    };
+    let (cmd, args) =
+        if cfg!(target_os = "macos") && std::path::Path::new("/Applications/Docker.app").is_dir() {
+            ("/usr/bin/open", vec!["-a", "/Applications/Docker.app"])
+        } else if cfg!(target_os = "macos") {
+            ("docker", vec!["desktop", "start"])
+        } else {
+            (
+                "systemctl",
+                vec!["--user", "--no-ask-password", "start", "docker.service"],
+            )
+        };
     let status = tokio::time::timeout(
         Duration::from_secs(90),
         tokio::process::Command::new(cmd)

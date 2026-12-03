@@ -102,6 +102,35 @@ pub fn create(db: &Connection, input: &Value) -> Result<Value> {
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(id);
+    let conversation = if let Some(previous) = input.get("replyToRunId").filter(|v| !v.is_null()) {
+        let previous = previous.as_str().context("Invalid reply target.")?;
+        let prior = get_run(db, previous)?;
+        ensure!(
+            prior["agent_id"] == agent,
+            "Choose the agent that owns this conversation."
+        );
+        let conversation = prior["conversation_id"]
+            .as_str()
+            .context("Missing conversation.")?;
+        let latest: String = db.query_row(
+            "SELECT id FROM runs WHERE conversation_id=? AND agent_id=? ORDER BY rowid DESC LIMIT 1",
+            params![conversation, agent], |r| r.get(0)
+        )?;
+        ensure!(
+            latest == previous,
+            "A newer turn exists. Open the latest turn before replying."
+        );
+        ensure!(
+            matches!(
+                prior["state"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "interrupted")
+            ),
+            "Wait for the current turn to finish."
+        );
+        conversation.to_owned()
+    } else {
+        conversation
+    };
     let stamp = now();
     db.execute_batch("SAVEPOINT create_native_run")?;
     let result = (|| -> Result<Value> {
@@ -356,7 +385,7 @@ fn admit(db: &Connection, candidate: &Value, snapshot: &Value, machine: &str) ->
 pub fn pump(app: &App) -> Result<()> {
     let candidates = rows(
         &app.lock(),
-        "SELECT id,agent_id,state,prompt,depth,(SELECT w.kind FROM worker_launch_requests w WHERE w.run_id=runs.id LIMIT 1) AS launch_kind FROM runs WHERE state='queued' ORDER BY created_at,rowid",
+        "SELECT id,agent_id,conversation_id,state,prompt,depth,(SELECT w.kind FROM worker_launch_requests w WHERE w.run_id=runs.id LIMIT 1) AS launch_kind FROM runs WHERE state='queued' ORDER BY created_at,rowid",
         &[],
     )?;
     for run in candidates {
@@ -418,12 +447,60 @@ pub fn pump(app: &App) -> Result<()> {
             }
             let sealed = machines::seal(&tx, machine, &secrets)?;
             let token = agent_token(app, agent, key)?;
+            let turns = conversation_turns(&tx, &run)?;
+            let prior = &turns[..turns
+                .iter()
+                .position(|t| t["id"] == key)
+                .context("Conversation turn missing.")?];
+            let mut prompt = run["prompt"].clone();
+            let mut session = Value::Null;
+            if snapshot["modelAuth"] == "chatgpt-plan" && capabilities["conversationResume"] == true
+            {
+                let first = turns[0]["id"].as_str().context("Missing first turn.")?;
+                let previous_thread = if let Some(last) = prior.last() {
+                    tx.query_row(
+                        "SELECT json_extract(e.payload_json,'$.threadId') FROM events e JOIN native_run_bindings b ON b.run_id=e.run_id WHERE e.run_id=? AND b.machine_id=? AND e.type='gateway.ready' AND json_extract(e.payload_json,'$.savedSession')=1 ORDER BY e.seq DESC LIMIT 1",
+                        params![last["id"].as_str(),machine], |r| r.get::<_,String>(0)
+                    ).optional()?
+                } else {
+                    None
+                };
+                session = json!({"key":first,"thread":previous_thread});
+            }
+            if !prior.is_empty() && session["thread"].is_null() {
+                // Older workers and pre-upgrade threads can recover their visible dialogue.
+                let mut history = Vec::new();
+                let mut bytes = 0;
+                for turn in prior.iter().rev() {
+                    let excerpt = |value: &Value| {
+                        let text = value.as_str().unwrap_or("");
+                        let mut chars = text.chars();
+                        let mut excerpt: String = chars.by_ref().take(12_000).collect();
+                        if chars.next().is_some() {
+                            excerpt.push_str(" [abbreviated]");
+                        }
+                        excerpt
+                    };
+                    let pair = json!({"user":excerpt(&turn["prompt"]),"assistant":excerpt(&turn["result"]),"state":turn["state"]}).to_string();
+                    if !history.is_empty() && bytes + pair.len() > 128_000 {
+                        break;
+                    }
+                    bytes += pair.len();
+                    history.push(pair);
+                }
+                history.reverse();
+                prompt = json!(format!(
+                    "Previous conversation (oldest first):\n{}\n\nCurrent user message:\n{}",
+                    history.join("\n"),
+                    run["prompt"].as_str().unwrap_or_default()
+                ));
+            }
             let cmd = machines::enqueue(
                 &tx,
                 machine,
                 Some(agent),
                 "run",
-                &json!({"snapshot":snapshot,"mode":if terminal {"terminal"}else{"task"},"runId":key,"prompt":run["prompt"],"coordinationToken":token,"encryptedSecrets":sealed}),
+                &json!({"snapshot":snapshot,"mode":if terminal {"terminal"}else{"task"},"runId":key,"prompt":prompt,"conversationSession":session,"coordinationToken":token,"encryptedSecrets":sealed}),
             )?;
             tx.execute(
                 "INSERT INTO native_run_bindings(run_id,command_id,machine_id) VALUES(?,?,?)",
@@ -521,6 +598,13 @@ pub fn stop_tree(db: &Connection, key: &str) -> Result<Value> {
     }
     Ok(json!({"ok":true,"stopped":stopped,"pending":pending}))
 }
+fn conversation_turns(db: &Connection, run: &Value) -> rusqlite::Result<Vec<Value>> {
+    rows(
+        db,
+        "SELECT id,prompt,result,state FROM runs WHERE conversation_id=? AND agent_id=? ORDER BY rowid",
+        &[&run["conversation_id"].as_str(), &run["agent_id"].as_str()],
+    )
+}
 async fn list(State(app): State<App>) -> Reply {
     let db = app.lock();
     let mut runs = vec![];
@@ -548,6 +632,8 @@ async fn one(State(app): State<App>, Path(key): Path<String>) -> Reply {
 struct Cursor {
     #[serde(default)]
     after: i64,
+    #[serde(default)]
+    conversation: bool,
 }
 async fn events(
     State(app): State<App>,
@@ -565,7 +651,11 @@ async fn events(
         let raw = e.as_object_mut().unwrap().remove("payload_json").unwrap();
         e["payload"] = serde_json::from_str(raw.as_str().unwrap())?;
     }
-    Ok(Json(json!({"run":run,"events":events})))
+    let mut snapshot = json!({"run":run,"events":events});
+    if cursor.conversation {
+        snapshot["turns"] = json!(conversation_turns(&db, &snapshot["run"])?);
+    }
+    Ok(Json(snapshot))
 }
 async fn stop(State(app): State<App>, Path(key): Path<String>) -> Reply {
     let db = app.lock();
@@ -596,10 +686,29 @@ async fn stop_all(State(app): State<App>) -> Reply {
 async fn stop_agent(State(app): State<App>, Path(agent): Path<String>) -> Reply {
     stop_many(&app, Some(&agent))
 }
+/// The active worker binding for a run: (machine, command, agent, saved harness).
+pub(crate) fn control_target(
+    db: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<(String, String, String, String)>> {
+    db.query_row("SELECT b.machine_id,b.command_id,r.agent_id,coalesce(json_extract(p.json,'$.harness'),'hermes') FROM native_run_bindings b JOIN runs r ON r.id=b.run_id JOIN run_profiles p ON p.run_id=b.run_id WHERE b.run_id=? AND b.stopping=0 AND r.state IN ('running','waiting_approval','waiting_input')",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()
+}
 fn control(app: &App, key: &str, kind: &str, v: &Value) -> Reply {
     let db = app.lock();
     let tx = db.unchecked_transaction()?;
-    let (machine,cmd,agent,harness):(String,String,String,String)=tx.query_row("SELECT b.machine_id,b.command_id,r.agent_id,coalesce(json_extract(p.json,'$.harness'),'hermes') FROM native_run_bindings b JOIN runs r ON r.id=b.run_id JOIN run_profiles p ON p.run_id=b.run_id WHERE b.run_id=? AND b.stopping=0 AND r.state IN ('running','waiting_approval','waiting_input')",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or_else(||ApiError::conflict("Run is not active."))?;
+    let out = control_in(&tx, key, kind, v)?;
+    tx.commit()?;
+    Ok(Json(out))
+}
+/// Queue a steer or approval command inside the caller's transaction; the caller commits.
+pub(crate) fn control_in(
+    tx: &Connection,
+    key: &str,
+    kind: &str,
+    v: &Value,
+) -> Result<Value, ApiError> {
+    let (machine, cmd, agent, harness) =
+        control_target(tx, key)?.ok_or_else(|| ApiError::conflict("Run is not active."))?;
     if harness != "hermes" {
         return Err(ApiError::conflict(
             "This harness accepts new messages after the current turn finishes.",
@@ -632,9 +741,8 @@ fn control(app: &App, key: &str, kind: &str, v: &Value) -> Reply {
                 .ok_or_else(|| ApiError::bad("Enter a message."))?
         );
     }
-    machines::enqueue(&tx, &machine, Some(&agent), kind, &payload)?;
-    tx.commit()?;
-    Ok(Json(json!({"ok":true,"pending":true})))
+    machines::enqueue(tx, &machine, Some(&agent), kind, &payload)?;
+    Ok(json!({"ok":true,"pending":true}))
 }
 async fn steer(State(app): State<App>, Path(key): Path<String>, Json(v): Json<Value>) -> Reply {
     control(&app, &key, "steer", &v)

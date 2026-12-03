@@ -172,6 +172,7 @@ async fn view_with_draft(
     let mut watch_meta = String::from("none");
     let mut log = String::new();
     let mut approval = String::new();
+    let mut conversation = String::new();
     let mut refresh = None;
     let mut stop_watch =
         r#"<button type="button" class="danger" disabled>Stop</button>"#.to_owned();
@@ -189,6 +190,26 @@ async fn view_with_draft(
                 let run = &snapshot["run"];
                 let state = run["state"].as_str().unwrap_or("");
                 watch_meta = format!("{} · {state}", run["id"].as_str().unwrap_or(run_id));
+                if let Some(turns) = snapshot["turns"].as_array() {
+                    conversation.push_str("<section><h2>Conversation</h2>");
+                    for turn in turns {
+                        conversation.push_str(&format!("<article><strong>You</strong><pre>{}</pre><strong>Agent</strong><pre>{}</pre></article>",html::esc(turn["prompt"].as_str().unwrap_or("")),html::esc(turn["result"].as_str().unwrap_or_else(||turn["state"].as_str().unwrap_or("")))));
+                    }
+                    if let Some(last) = turns.last() {
+                        let latest = last["id"].as_str().unwrap_or("");
+                        if latest != run_id {
+                            conversation.push_str(&format!(
+                                r#"<a href="/ui/jobs/{}">Open latest turn</a>"#,
+                                html::attr(latest)
+                            ));
+                        } else if !active(state) {
+                            conversation.push_str(&format!(r#"<form method="post" action="/ui/jobs/submit" class="stack">{}<input type="hidden" name="agentId" value="{}"><input type="hidden" name="replyToRunId" value="{}"><label>Reply<textarea name="prompt" required maxlength="20000"></textarea></label><button class="primary">Send reply</button></form>"#,html::csrf_field(&session),html::attr(run["agent_id"].as_str().unwrap_or("")),html::attr(run_id)));
+                        }
+                    }
+                    conversation.push_str(
+                        r#"</section><script defer src="/assets/conversation.js"></script>"#,
+                    );
+                }
                 if active(state) {
                     refresh = Some(2);
                 }
@@ -278,6 +299,7 @@ async fn view_with_draft(
         </div>
       </form>
       {approval}
+      {conversation}
       <div class="split">
         <div>
           <h2>Recent</h2>
@@ -358,6 +380,8 @@ pub struct SubmitForm {
     #[serde(rename = "agentId")]
     pub agent_id: String,
     pub prompt: String,
+    #[serde(rename = "replyToRunId")]
+    pub reply_to: Option<String>,
 }
 
 async fn rejected_submission(
@@ -403,7 +427,7 @@ pub async fn submit(
     let result = api::call(
         &app,
         Call::CreateRun,
-        Some(json!({"agentId": agent, "prompt": form.prompt.trim()})),
+        Some(json!({"agentId": agent, "prompt": form.prompt.trim(),"replyToRunId":form.reply_to})),
     )
     .await;
     match result {

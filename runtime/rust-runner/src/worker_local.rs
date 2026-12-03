@@ -552,9 +552,84 @@ pub(crate) async fn watch_terminal(
     }
 }
 
+async fn connect(root: &Path) -> Result<UnixStream> {
+    check_root(root)?;
+    let unavailable = "Could not reach the worker command socket. Start or upgrade the assigned worker and check --state-dir.";
+    let path = active_socket(root)?.context(unavailable)?;
+    let (path, _alias) = short_socket(&path)?;
+    let socket = UnixStream::connect(path).await.context(unavailable)?;
+    ensure!(
+        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        "The worker is owned by a different user."
+    );
+    Ok(socket)
+}
+
+/// Starts the same worker-owned flow as the CLI and opens its private local start page.
+pub async fn desktop_login(root: &Path, agent: &str) -> Result<()> {
+    check_id(agent)?;
+    let socket = connect(root).await?;
+    let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
+    send(
+        &mut writer,
+        &Action::Login {
+            agent: agent.into(),
+        },
+    )
+    .await?;
+    loop {
+        match receive(&mut reader, REPLY_LIMIT).await? {
+            Reply::Progress(notice) => {
+                let url = login_start_url(&notice).context("Missing local sign-in page.")?;
+                let opener = if cfg!(target_os = "macos") {
+                    "/usr/bin/open"
+                } else {
+                    "xdg-open"
+                };
+                let status = tokio::process::Command::new(opener)
+                    .arg(url.as_str())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status()
+                    .await?;
+                ensure!(status.success(), "Could not open the sign-in browser.");
+            }
+            Reply::Result(state) => {
+                ensure!(state["state"] == "connected", "Sign-in did not complete.");
+                return Ok(());
+            }
+            Reply::Error(message) => bail!("{message}"),
+        }
+    }
+}
+
+fn login_start_url(notice: &str) -> Option<reqwest::Url> {
+    let line = notice.lines().last()?;
+    let url = reqwest::Url::parse(
+        line.strip_prefix("Open ")?
+            .strip_suffix(" in your browser.")?,
+    )
+    .ok()?;
+    let key = url.path().strip_prefix("/start/")?;
+    (url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && key.len() == 43
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then_some(url)
+}
+
 pub async fn command(root: &Path, mut action: Action) -> Result<()> {
     check_id(action.agent())?;
-    check_root(root)?;
     let agent = action.agent().to_owned();
     let terminal = matches!(action, Action::Terminal { .. });
     let wait = matches!(action, Action::Run { wait: true, .. });
@@ -574,14 +649,7 @@ pub async fn command(root: &Path, mut action: Action) -> Result<()> {
         }
         _ => {}
     }
-    let unavailable = "Could not reach the worker command socket. Start or upgrade the assigned worker and check --state-dir.";
-    let path = active_socket(root)?.context(unavailable)?;
-    let (path, _alias) = short_socket(&path)?;
-    let socket = UnixStream::connect(path).await.context(unavailable)?;
-    ensure!(
-        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
-        "The worker is owned by a different user."
-    );
+    let socket = connect(root).await?;
     let (reader, mut writer) = socket.into_split();
     let mut reader = BufReader::new(reader);
     send(&mut writer, &action).await?;
@@ -616,6 +684,26 @@ pub async fn command(root: &Path, mut action: Action) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_opens_only_worker_login_start_links() {
+        let key = "a".repeat(43);
+        let progress = |url: &str| format!("Instructions\nOpen {url} in your browser.");
+        assert!(
+            login_start_url(&progress(&format!("http://127.0.0.1:1189/start/{key}"))).is_some()
+        );
+        for bad in [
+            format!("https://example.org:1189/start/{key}"),
+            format!("http://localhost:1189/start/{key}"),
+            format!("http://127.0.0.1:1189/start/{key}?retry=1"),
+            format!("http://127.0.0.1:1189/start/{key}#ref"),
+            format!("http://127.0.0.1:1189/start/{key}/other"),
+            format!("http://127.0.0.1:1189/anything/{key}"),
+            format!("http://u@127.0.0.1:1189/start/{key}"),
+        ] {
+            assert!(login_start_url(&progress(&bad)).is_none());
+        }
+    }
+
     #[test]
     fn worker_commands_reject_foreign_paths_and_refuse_to_replace_regular_files() -> Result<()> {
         assert!(launch_path("other/agent").is_err());

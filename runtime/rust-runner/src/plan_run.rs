@@ -64,6 +64,25 @@ pub(crate) async fn run(
         "-e".into(),
         "RUST_LOG=off".into(),
     ]);
+    let session = &command.payload["conversationSession"];
+    let mut resume = None;
+    let saved = !session.is_null();
+    if saved {
+        use sha2::{Digest, Sha256};
+        let key = format!(
+            "{:x}",
+            Sha256::digest(required_str(session, "key")?.as_bytes())
+        );
+        let store = area.join("codex-sessions");
+        crate::directory(&store)?;
+        let path = store.join(key);
+        crate::directory(&path)?;
+        create.extend([
+            "--mount".into(),
+            engine::bind(&path, "target=/home/agent/sessions", false)?,
+        ]);
+        resume = session["thread"].as_str();
+    }
     for (source, mount) in [
         (area.join("private"), "target=/workspace/private"),
         (root.join("shared"), "target=/workspace/shared"),
@@ -107,25 +126,36 @@ pub(crate) async fn run(
             let input = child.stdin.take().context("Missing Codex input")?;
             let output = child.stdout.take().context("Missing Codex output")?;
             let emit = |mut event: Value| {
+                if saved && event["type"] == "gateway.ready" {
+                    event["payload"]["savedSession"] = true.into();
+                }
                 event["session_id"] = command.id.to_string().into();
                 engine::redact(&mut event, &secrets);
                 outbox.event(command.id, run_id, event)
             };
             let mut pending = String::new();
-            let result = conversation(input, output, model, prompt, &token, |mut event| {
-                if event["type"] == "message.delta" {
-                    let safe = stream_text(
-                        &mut pending,
-                        event["payload"]["text"].as_str().unwrap_or_default(),
-                        &token,
-                    );
-                    if safe.is_empty() {
-                        return Ok(());
+            let result = conversation(
+                input,
+                output,
+                model,
+                prompt,
+                &token,
+                (saved, resume),
+                |mut event| {
+                    if event["type"] == "message.delta" {
+                        let safe = stream_text(
+                            &mut pending,
+                            event["payload"]["text"].as_str().unwrap_or_default(),
+                            &token,
+                        );
+                        if safe.is_empty() {
+                            return Ok(());
+                        }
+                        event["payload"]["text"] = safe.into();
                     }
-                    event["payload"]["text"] = safe.into();
-                }
-                emit(event)
-            })
+                    emit(event)
+                },
+            )
             .await;
             if result.as_ref().is_err_and(|e| e.is::<SignInRequired>()) {
                 crate::plan_auth::mark_rejected(root, agent, binding, &token).await?;
@@ -258,6 +288,7 @@ async fn conversation(
     model: &str,
     prompt: &str,
     token: &str,
+    session: (bool, Option<&str>),
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<Value> {
     let mut output = BufReader::new(stdout);
@@ -302,11 +333,19 @@ async fn conversation(
                     send(&mut input, json!({"method":"initialized","params":{}})).await?;
                     // The pinned provider supports an in-memory bearer override. Deliver it only
                     // over this pipe, outside argv, process environments, and the persistent workspace.
-                    send(&mut input,json!({"id":2,"method":"thread/start","params":{
+                    let mut params = json!({
                         "model":model,"modelProvider":"openai_chatgpt_plan","cwd":"/workspace/shared",
-                        "approvalPolicy":"never","sandbox":"danger-full-access","ephemeral":true,
+                        "approvalPolicy":"never","sandbox":"danger-full-access",
                         "config":{"model_providers.openai_chatgpt_plan.experimental_bearer_token":token}
-                    }})).await?;
+                    });
+                    let method = if let Some(id) = session.1 {
+                        params["threadId"] = id.into();
+                        "thread/resume"
+                    } else {
+                        params["ephemeral"] = (!session.0).into();
+                        "thread/start"
+                    };
+                    send(&mut input, json!({"id":2,"method":method,"params":params})).await?;
                 }
                 2 => {
                     thread = result
@@ -435,10 +474,18 @@ mod tests {
         let mut events = Vec::new();
         let (driven, reply) = tokio::join!(
             driver,
-            conversation(write, read, "model", "question", "test-sentinel", |event| {
-                events.push(event);
-                Ok(())
-            })
+            conversation(
+                write,
+                read,
+                "model",
+                "question",
+                "test-sentinel",
+                (false, None),
+                |event| {
+                    events.push(event);
+                    Ok(())
+                }
+            )
         );
         driven.unwrap();
         assert_eq!(reply.unwrap()["text"], "Hello");
@@ -484,6 +531,7 @@ mod tests {
             "model",
             "only-once",
             "test-token",
+            (false, None),
             |_| Ok(()),
         )
         .await

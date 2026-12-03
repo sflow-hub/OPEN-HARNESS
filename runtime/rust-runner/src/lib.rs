@@ -481,7 +481,7 @@ async fn control(target: Option<mpsc::Sender<Control>>, command: Command) -> Res
 }
 
 fn capabilities(container: bool) -> Value {
-    json!({"container":container, "workerLaunch":true, "direct":false, "desktop":false, "virtualDesktop":false,
+    json!({"container":container, "workerLaunch":true,"conversationResume":true, "direct":false, "desktop":false, "virtualDesktop":false,
         "harnesses":harnesses::HARNESSES.map(|harness| harness.id),
         "detail":"Headless Docker worker."})
 }

@@ -36,6 +36,8 @@ const TABS: &[(&str, &str)] = &[
     ("routines", "Routines"),
     ("files", "Files"),
     ("machines", "Machines"),
+    ("setup", "Set up"),
+    ("phone", "Remote access"),
 ];
 
 pub struct Page {

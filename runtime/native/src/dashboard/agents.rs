@@ -70,7 +70,7 @@ async fn view(
         list.push_str(&html::list_item(name, &meta, &actions));
     }
     if list.is_empty() {
-        list.push_str(r#"<li><div class="muted">No agents yet.</div></li>"#);
+        list.push_str(r#"<li><div class="muted">No agents yet.</div><a class="primary" href="/ui/setup">Set up this Mac</a></li>"#);
     }
     let model_connections = html::model_connection_options(app).await;
     let body = format!(

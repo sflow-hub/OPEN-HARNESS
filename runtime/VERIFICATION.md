@@ -5470,3 +5470,9 @@ call or user-agent work was used. Logs are
 `/tmp/open-harness-simple-credentials-before.log`,
 `/tmp/open-harness-simple-approval-before.log`, and
 `/tmp/open-harness-simple-draft-before.log`.
+
+## Mac and iPhone first-run candidate — December 2, 2026
+
+The candidate is based on GitHub main at `09675e5`. The fresh-workspace regression exercised first launch, setup retries, duplicate clicks, persistence across a coordinator restart and a test reply. A WebKit desktop and iPhone walkthrough used a real scoped phone connection over its Unix socket, a single-use fixture invitation and a mocked Codex worker. The Mac confirmed the phone, started a conversation, followed the iPhone reply automatically and revoked the phone. The mobile transcript showed single copies of the messages. The Foundation pairing suite exercised device-only Keychain item attributes and cold reopen using isolated storage and transport fixtures.
+
+A live Tailscale CLI check on the test Mac reported that Serve was disabled and provided a per-Mac permission link. Successful tailnet HTTPS and cellular handoff with this new pairing build, production Apple signing, TestFlight distribution and an unaided next-day run on a fresh account remain release acceptance checks.
