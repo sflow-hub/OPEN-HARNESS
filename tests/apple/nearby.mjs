@@ -1,8 +1,8 @@
 // WebKit UI checks with native replies supplied by a paired-device fixture.
-const assert = require("node:assert/strict");
-const { resolve } = require("node:path");
-const { pathToFileURL } = require("node:url");
-const { webkit, devices } = require("playwright");
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { webkit, devices } from "playwright";
 
 async function nearby(browser, device) {
   const page = await browser.newPage(devices[device]);

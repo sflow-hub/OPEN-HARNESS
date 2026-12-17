@@ -95,7 +95,7 @@ LABEL dev.openharness.build.mode=$OPEN_HARNESS_BUILD_MODE
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
     sh /opt/open-harness-build/helpers/check-native-platform.sh \
  && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh 20261003T180000Z /opt/open-harness-build/lock/ubuntu-os-packages.txt \
- && apt-get update \
+ && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
  && DEBIAN_FRONTEND=noninteractive xargs --no-run-if-empty --delimiter='\n' \
       --arg-file=/opt/open-harness-build/lock/ubuntu-os-packages.txt \
       apt-get install -y --no-install-recommends \

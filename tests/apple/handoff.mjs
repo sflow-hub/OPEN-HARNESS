@@ -1,15 +1,15 @@
 // Run after cargo build. This fixture replaces the Tailscale link, camera and model;
 // the two WebKit views, phone socket, scoped grants, coordinator and SQLite are real.
-const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
-const { randomBytes, createHash, randomUUID } = require("node:crypto");
-const { mkdtempSync, rmSync } = require("node:fs");
-const http = require("node:http");
-const { resolve, join } = require("node:path");
-const { pathToFileURL } = require("node:url");
-const { DatabaseSync } = require("node:sqlite");
-const { once } = require("node:events");
-const { webkit, devices } = require("playwright");
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes, createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import { resolve, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
+import { webkit, devices } from "playwright";
 
 async function main() {
   const state = mkdtempSync("/tmp/oh-onboarding-");

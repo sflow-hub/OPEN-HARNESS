@@ -1,8 +1,8 @@
 // Exercise the bundled phone page with deterministic native session callbacks.
-const assert = require("node:assert/strict");
-const { resolve } = require("node:path");
-const { pathToFileURL } = require("node:url");
-const { webkit, devices } = require("playwright");
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { webkit, devices } from "playwright";
 
 async function test(browser, device) {
   const page = await browser.newPage(devices[device]);
