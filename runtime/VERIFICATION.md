@@ -5731,3 +5731,9 @@ On the paired iPhone 13, ending iPhone Mirroring produced a lock-state notificat
 On regular build 19, the last character typed immediately before ending Mirroring survived forced termination 57 seconds after the lock notification. Clearing the draft and restarting again left the editor empty. The Mac still had the original five submissions and five receipts. No test draft was sent. The renewal snapshot matched the regular build.
 
 The 263 native client checks included migration, cold start while locked, repeated edits, damaged and stale files, delivery acknowledgements and revocation. WebKit tests passed on three screen layouts. Local recovery, handoff, installation, renewal, workspace tests, formatting and Clippy passed.
+
+## Checking Keychain access after disconnecting iPhone Mirroring — December 17, 2026
+
+On a paired iPhone 13, a temporary signed build based on build 19 checked access to its own device-only Keychain record. Mirroring quit and no live developer monitor ran during the check. The phone recorded elapsed time, app and data protection states, and operation results locally. All 17 scheduled reads and the final read succeeded before the background task expired at 26 seconds. Protected data remained available. The test withheld the delayed edits and created no recovery file. This run leaves recovery under a real Keychain lock unverified.
+
+For the physical lock check, keep Mirroring disconnected, open the test draft on the phone and lock it with the side button. Verify that protected data becomes unavailable and that reading the same Keychain item returns `errSecInteractionNotAllowed` before attempting the delayed edits. Check the actual write results, terminate the app while locked, then verify the last edit after unlocking. Confirm that recovery removes the file and sends no message to the Mac.
