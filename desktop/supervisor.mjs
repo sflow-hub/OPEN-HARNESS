@@ -27,7 +27,7 @@ export function supervise(entries, shutdownMs = 20_000) {
     };
     const onSignal = () => stop();
     for (const signal of signals) process.on(signal, onSignal);
-    for (const { entry, cwd, env = {} } of entries) {
+    for (const { entry, cwd, env = {}, sigtermExitCode } of entries) {
       const child = spawn(process.execPath, [entry], { cwd, env: { ...process.env, ...env }, stdio: 'inherit' });
       children.add(child);
       child.once('error', error => { console.error(`${entry} failed: ${error.message}`); stop(1); });
@@ -36,7 +36,7 @@ export function supervise(entries, shutdownMs = 20_000) {
         if (!stopping) {
           console.error(`${entry} stopped with ${signal || `code ${code ?? 'unknown'}`}.`);
           stop(code || 1);
-        } else if (code) exitCode ||= code;
+        } else if (code && !(child.killed && code === sigtermExitCode)) exitCode ||= code;
         if (!children.size) finish();
       });
     }
@@ -48,6 +48,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   process.exitCode = await supervise([
     { entry: '/opt/open-harness/runtime/service.mjs', cwd: '/opt/open-harness/runtime', env: { OPEN_HARNESS_PORT: '4317', OPEN_HARNESS_MOCK: '0' } },
     { entry:'/opt/open-harness/stream-proxy.mjs',cwd:'/opt/open-harness',env:{PORT:'3000',HOST:'0.0.0.0'} },
-    { entry: '/opt/open-harness/app/server.js', cwd: '/opt/open-harness/app', env: { PORT: '3001', HOST: '127.0.0.1' } },
+    // vinext drains requests and background work, then explicitly exits with 128 + SIGTERM.
+    { entry: '/opt/open-harness/app/server.js', cwd: '/opt/open-harness/app', env: { PORT: '3001', HOST: '127.0.0.1' }, sigtermExitCode: 143 },
   ]);
 }
