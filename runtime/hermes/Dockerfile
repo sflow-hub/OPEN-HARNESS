@@ -54,15 +54,24 @@ RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/o
  && chmod -R a+rX /out \
  && rm -rf /var/lib/apt/lists/*
 
-# curl with HTTP/3: signed Ubuntu source and build dependencies (network), then the tested three-file packaging
-# change and the unchanged distribution build, both flavours and their tests as a non-root builder, offline.
-FROM oh-ubuntu AS curl-builder
+# Keep the signed binary indexes separate from the source build and out of the final image.
+# Later installs mount disposable writable copies so APT can lock them without refreshing the snapshot.
+FROM oh-ubuntu AS oh-ubuntu-index
 ARG TARGETARCH
 ARG BUILDARCH
 ARG OPEN_HARNESS_BUILD_MODE
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
     sh /opt/open-harness-build/helpers/check-native-platform.sh \
- && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh 20261003T180000Z /opt/open-harness-build/lock/ubuntu-os-packages.txt \
+ && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh 20261003T180000Z /opt/open-harness-build/lock/ubuntu-os-packages.txt
+
+# curl with HTTP/3: signed Ubuntu source and build dependencies (network), then the tested three-file packaging
+# change and the unchanged distribution build, both flavours and their tests as a non-root builder, offline.
+FROM oh-ubuntu-index AS curl-builder
+ARG TARGETARCH
+ARG BUILDARCH
+ARG OPEN_HARNESS_BUILD_MODE
+RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
+    sh /opt/open-harness-build/helpers/check-native-platform.sh \
  && sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
  && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
  && DEBIAN_FRONTEND=noninteractive sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages build-dep curl=8.18.0-1ubuntu2.7 \
@@ -95,7 +104,6 @@ LABEL dev.openharness.build.mode=$OPEN_HARNESS_BUILD_MODE
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
     sh /opt/open-harness-build/helpers/check-native-platform.sh \
  && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh 20261003T180000Z /opt/open-harness-build/lock/ubuntu-os-packages.txt \
- && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
  && DEBIAN_FRONTEND=noninteractive xargs --no-run-if-empty --delimiter='\n' \
       --arg-file=/opt/open-harness-build/lock/ubuntu-os-packages.txt \
       sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install \
@@ -104,18 +112,17 @@ RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/o
 # The three rebuilt runtime packages (not the dev, doc or debug ones), kept with their build provenance as in
 # the tested image, and their one new dependency.
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
+    --mount=type=bind,from=oh-ubuntu-index,source=/var/lib/apt/lists,target=/var/lib/apt/lists,rw \
     --mount=type=bind,from=curl-builder,source=/out,target=/mnt/curl-http3 \
     mkdir -p /opt/open-harness/curl \
  && cp -R /mnt/curl-http3/debs /opt/open-harness/curl/packages \
  && cp -R /mnt/curl-http3/provenance /opt/open-harness/curl/provenance \
- && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libnghttp3-9=1.12.0-1 \
+ && DEBIAN_FRONTEND=noninteractive sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install libnghttp3-9=1.12.0-1 \
  && dpkg -i /opt/open-harness/curl/packages/curl_8.18.0-1ubuntu2.7+openharness.http3.1_${TARGETARCH}.deb \
       /opt/open-harness/curl/packages/libcurl4t64_8.18.0-1ubuntu2.7+openharness.http3.1_${TARGETARCH}.deb \
       /opt/open-harness/curl/packages/libcurl3t64-gnutls_8.18.0-1ubuntu2.7+openharness.http3.1_${TARGETARCH}.deb \
  && apt-get check \
- && chmod -R a+rX /opt/open-harness/curl \
- && rm -rf /var/lib/apt/lists/*
+ && chmod -R a+rX /opt/open-harness/curl
 # Official Python 3.12.14 prefix; its native extensions were checked against these Ubuntu libraries.
 COPY --from=oh-python /usr/local/ /usr/local/
 ENV PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 PYTHON_VERSION=3.12.14
@@ -124,21 +131,21 @@ RUN ldconfig && python --version && python -m pip check
 # in the image with their signed-index metadata; the release gate re-verifies them against the lock instead of
 # downloading them again. Their remaining dependencies are the pinned Ubuntu packages of the tested image.
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
+    --mount=type=bind,from=oh-ubuntu-index,source=/var/lib/apt/lists,target=/var/lib/apt/lists,rw \
     --mount=type=bind,from=debian-inputs,source=/out,target=/mnt/debian-inputs \
     mkdir -p /opt/open-harness/debian-browser/ubuntu-provenance \
  && cp -R /mnt/debian-inputs/packages /opt/open-harness/debian-browser/packages \
  && cp -R /mnt/debian-inputs/metadata /opt/open-harness/debian-browser/provenance \
- && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
  && /usr/local/bin/python3 /opt/open-harness-build/helpers/debian_inputs.py install-args \
       --lock /opt/open-harness-build/lock/runtime-inputs.lock.json --arch "$TARGETARCH" \
       --packages /opt/open-harness/debian-browser/packages > /tmp/open-harness-browser-install.txt \
  && DEBIAN_FRONTEND=noninteractive xargs --no-run-if-empty --delimiter='\n' \
-      --arg-file=/tmp/open-harness-browser-install.txt apt-get install -y --no-install-recommends \
+      --arg-file=/tmp/open-harness-browser-install.txt sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install \
  && apt-get check && ldconfig \
  && cp /var/lib/apt/lists/*InRelease /opt/open-harness/debian-browser/ubuntu-provenance/ \
  && dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\n' > /opt/open-harness/debian-browser/ubuntu-provenance/packages.tsv \
  && chmod -R a+rX /opt/open-harness/debian-browser \
- && rm -rf /var/lib/apt/lists/* /tmp/open-harness-browser-install.txt
+ && rm /tmp/open-harness-browser-install.txt
 # Official Node 24.21.0 binary and npm tree with the Node license; npm becomes the verified 11.20.0.
 COPY --from=oh-node /usr/local/bin/node /usr/local/bin/node
 COPY --from=oh-node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -166,7 +173,8 @@ RUN git clone https://github.com/NousResearch/hermes-agent.git /opt/hermes-agent
 # These compile browser native addons; the MVP runtime supplies Python, Node and
 # shell tools, not a system C/C++ development environment. Keep installer outputs.
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
-    sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update && apt-get install -y --no-install-recommends make g++ \
+    --mount=type=bind,from=oh-ubuntu-index,source=/var/lib/apt/lists,target=/var/lib/apt/lists,rw \
+    sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install make g++ \
   && npm install -g --allow-scripts=@askjo/camofox-browser,agent-browser,better-sqlite3 \
     agent-browser@0.37.1 @askjo/camofox-browser@1.16.0 \
   && apt-get purge -y --auto-remove make g++ \
@@ -183,7 +191,8 @@ RUN CUA_DRIVER_RS_VERSION="$CUA_DRIVER_VERSION" CUA_DRIVER_RS_HOME=/opt/cua-driv
 # The slim Python image ships _tkinter but not its Tcl/Tk runtime libraries.
 # The coordinator UID must also traverse the parent of its private profile mount.
 RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \
-    sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update && apt-get install -y --no-install-recommends libtk8.6 \
+    --mount=type=bind,from=oh-ubuntu-index,source=/var/lib/apt/lists,target=/var/lib/apt/lists,rw \
+    sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install libtk8.6 \
   && rm -rf /var/lib/apt/lists/* \
   && chmod 0755 /home/hermes
 # Keep frequently changed managed-policy files after the expensive upstream layers.

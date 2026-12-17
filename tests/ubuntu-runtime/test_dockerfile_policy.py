@@ -8,6 +8,8 @@ import support
 
 BEGIN = '# ---- BEGIN unchanged production installation tail (runtime/hermes/Dockerfile) ----\n'
 END = '# ---- END unchanged production installation tail ----\n'
+INDEX_MOUNT = '--mount=type=bind,from=oh-ubuntu-index,source=/var/lib/apt/lists,target=/var/lib/apt/lists,rw'
+INSTALL = 'sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install'
 
 
 def instructions(text):
@@ -52,7 +54,7 @@ class DockerfilePolicy(unittest.TestCase):
                 pinned[(match.group(3), match.group(4))] = match.group(2)
                 self.assertEqual(match.group(1), match.group(3))
             else:
-                self.assertRegex(line, r'^(oh-(ubuntu|python|node)-\$\{TARGETARCH\}|oh-ubuntu|oh-python|runtime) AS [\w-]+$')
+                self.assertRegex(line, r'^(oh-(ubuntu|python|node)-\$\{TARGETARCH\}|oh-ubuntu|oh-ubuntu-index|oh-python|runtime) AS [\w-]+$')
         expected = {(image, arch): digest for image, data in self.lock['images'].items()
                     for arch, digest in data['manifests'].items()}
         self.assertEqual(pinned, expected)
@@ -75,7 +77,9 @@ class DockerfilePolicy(unittest.TestCase):
         candidate = support.PRODUCTION_DOCKERFILE.read_text()
         tail = candidate[candidate.index(BEGIN) + len(BEGIN):candidate.index(END)]
         tail = tail.replace('ARG OPEN_HARNESS_RUNTIME=6', 'ARG OPEN_HARNESS_RUNTIME=' + re.search(r'RUNTIME_CONTRACT = (\d+)', (support.REPO / 'runtime/readiness.ts').read_text()).group(1))
-        tail = tail.replace('RUN apt-get update &&', 'RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \\\n    sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update &&')
+        tail = tail.replace('RUN apt-get update && apt-get install -y --no-install-recommends',
+                            'RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build \\\n'
+                            f'    {INDEX_MOUNT} \\\n    {INSTALL}')
         start = self.text.index('COPY runtime/hermes/security-constraints.txt')
         self.assertEqual(self.text[start:start + len(tail)], tail)
 
@@ -113,7 +117,7 @@ class DockerfilePolicy(unittest.TestCase):
         self.assertIn(f'source --download-only curl={curl["source"]["version"]} ', builder)
         self.assertIn('install ' + ' '.join(curl['buildDependencies']) + ' ', builder)
         install = self.runs('runtime')[1]
-        self.assertIn('apt-get install -y --no-install-recommends ' + ' '.join(self.lock['ubuntu']['curlRuntimeDependencies']), install)
+        self.assertIn(INSTALL + ' ' + ' '.join(self.lock['ubuntu']['curlRuntimeDependencies']), install)
         self.assertIn('cp -R /mnt/curl-http3/debs /opt/open-harness/curl/packages', install)
         files = re.findall(r'dpkg -i ((?:/opt/open-harness/curl/packages/\S+\s+)+)', install)[0].split()
         files = [f.removeprefix('/opt/open-harness/curl/packages/') for f in files]
@@ -126,21 +130,37 @@ class DockerfilePolicy(unittest.TestCase):
                 f'{self.lock["ubuntu"]["snapshot"]} /opt/open-harness-build/lock/ubuntu-os-packages.txt')
         self.assertEqual(self.text.count(call), 2)
         refresh = 'sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update'
-        for stage in ('curl-builder', 'runtime'):
+        for stage in ('oh-ubuntu-index', 'curl-builder', 'runtime'):
             for step in self.runs(stage):
                 self.assertNotIn('apt-get update', step)
                 self.assertNotIn('Acquire::Retries=0', step)
-                if refresh in step:
+                if 'ubuntu-snapshot.sh' in step:
                     self.assertIn('from=build-inputs,source=/opt/open-harness-build,target=/opt/open-harness-build', step)
-        for stage in ('curl-builder', 'runtime'):
+        for stage in ('oh-ubuntu-index', 'runtime'):
             first = self.runs(stage)[0]
             self.assertLess(first.index('check-native-platform.sh'), first.index(call), stage)
-            self.assertLess(first.index(call), first.index('apt-get'), stage)
-            self.assertLess(first.index(refresh), first.index('ubuntu-snapshot.sh --packages'), stage)
-        self.assertIn('ubuntu-snapshot.sh --packages build-dep curl=', self.runs('curl-builder')[0])
-        self.assertIn('ubuntu-snapshot.sh --packages install', self.runs('runtime')[0])
+            self.assertNotIn('apt-get', first[:first.index(call)])
+        self.assertEqual(self.text.count(refresh), 1)
+        builder = self.runs('curl-builder')[0]
+        self.assertLess(builder.index('deb deb-src'), builder.index(refresh))
+        self.assertLess(builder.index(refresh), builder.index('ubuntu-snapshot.sh --packages build-dep curl='))
+        first = self.runs('runtime')[0]
+        self.assertLess(first.index(call), first.index(INSTALL))
+        self.assertLess(first.index(INSTALL), first.index('rm -rf /var/lib/apt/lists/*'))
         for forbidden in ('APT::Snapshot', 'snapshot.ubuntu.com', 'apt.conf.d', 'CAInfo', 'ca-certificates.crt'):
             self.assertNotIn(forbidden, self.text)
+
+    def test_later_installs_reuse_the_signed_binary_indexes_only(self):
+        self.assertEqual(self.stage('oh-ubuntu-index')[0], ('FROM', 'oh-ubuntu AS oh-ubuntu-index'))
+        self.assertEqual(len(self.runs('oh-ubuntu-index')), 1)
+        self.assertEqual(self.stage('curl-builder')[0], ('FROM', 'oh-ubuntu-index AS curl-builder'))
+        self.assertEqual(self.stage('runtime')[0], ('FROM', 'oh-ubuntu AS runtime'))
+        installs = [step for step in self.runs('runtime')[1:] if INSTALL in step or 'apt-get install' in step]
+        self.assertEqual(len(installs), 4)
+        for step in installs:
+            self.assertLess(step.index(INDEX_MOUNT), step.index(INSTALL))
+            self.assertNotIn('apt-get install', step)
+            self.assertNotIn('type=cache', step)
 
     def test_signed_apt_and_distribution_test_policy_are_preserved(self):
         lowered = self.text.lower()
@@ -151,7 +171,7 @@ class DockerfilePolicy(unittest.TestCase):
         self.assertNotIn(' -nc', self.text)
 
     def test_debian_repositories_stay_out_of_ubuntu_stages(self):
-        ubuntu_stages = ('curl-builder', 'runtime', 'verify', 'verified-runtime')
+        ubuntu_stages = ('oh-ubuntu-index', 'curl-builder', 'runtime', 'verify', 'verified-runtime')
         for name in ubuntu_stages:
             body = ' '.join(a for _, a in self.stage(name))
             for forbidden in ('deb.debian.org', 'security.debian.org', 'snapshot.debian.org', 'debian.sources',
@@ -198,7 +218,7 @@ class DockerfilePolicy(unittest.TestCase):
         self.assertIn(('LABEL', 'dev.openharness.build.mode=$OPEN_HARNESS_BUILD_MODE'), self.stage('runtime'))
 
     def test_every_stage_that_fetches_runs_the_native_platform_guard(self):
-        for stage in ('build-inputs', 'debian-inputs', 'curl-builder', 'runtime'):
+        for stage in ('build-inputs', 'debian-inputs', 'oh-ubuntu-index', 'curl-builder', 'runtime'):
             self.assertIn('check-native-platform.sh', self.runs(stage)[0], stage)
 
     def test_verification_is_part_of_the_default_target(self):
