@@ -98,6 +98,7 @@ async fn view_with_draft(
     page_n: usize,
     draft: Option<&SubmitForm>,
 ) -> Response {
+    let mut notice = notice;
     let agents = api::call(app, Call::Agents, None)
         .await
         .map(|v| api::agents_list(&v))
@@ -109,11 +110,15 @@ async fn view_with_draft(
     let mut threads = Vec::new();
     let mut titles = HashMap::new();
     for run in &runs {
-        let id = run["conversation_id"]
+        let thread_id = run["conversation_id"]
             .as_str()
             .unwrap_or_else(|| run["id"].as_str().unwrap_or(""));
+        let agent = run["agent_id"]
+            .as_str()
+            .or_else(|| run["agentId"].as_str())
+            .unwrap_or("");
         if titles
-            .insert(id, run["prompt"].as_str().unwrap_or(""))
+            .insert((agent, thread_id), run["prompt"].as_str().unwrap_or(""))
             .is_none()
         {
             threads.push(run);
@@ -128,7 +133,7 @@ async fn view_with_draft(
             .or_else(|| run["agentId"].as_str())
             .unwrap_or("");
         let state = run["state"].as_str().unwrap_or("");
-        let prompt = titles[run["conversation_id"].as_str().unwrap_or(id)];
+        let prompt = titles[&(agent, run["conversation_id"].as_str().unwrap_or(id))];
         let prompt = if prompt.chars().count() > 80 {
             format!("{}…", prompt.chars().take(80).collect::<String>())
         } else {
@@ -195,20 +200,35 @@ async fn view_with_draft(
                             &[("step", "continue"), ("run", run_id)],
                         );
                     }
-                    conversation.push_str("<section class=\"thread\"><h2>Conversation</h2>");
+                    let last = turns.last().unwrap_or(run);
+                    let latest = last["id"].as_str().unwrap_or(run_id);
+                    let busy = active(last["state"].as_str().unwrap_or(state));
+                    conversation.push_str(&format!(
+                        r#"<section class="thread" data-latest="/ui/jobs/{}" data-busy="{busy}"><h2>Conversation</h2>"#,
+                        html::attr(latest)
+                    ));
                     for turn in turns {
                         conversation.push_str(&format!("<article><strong>You</strong><pre>{}</pre><strong>Assistant</strong><pre>{}</pre></article>",html::esc(turn["prompt"].as_str().unwrap_or("")),html::esc(turn["result"].as_str().unwrap_or_else(||turn["state"].as_str().unwrap_or("")))));
                     }
-                    if let Some(last) = turns.last() {
-                        let latest = last["id"].as_str().unwrap_or("");
+                    if latest != run_id && draft.is_none() {
+                        conversation.push_str(&format!(
+                            r#"<a href="/ui/jobs/{}">Open latest turn</a>"#,
+                            html::attr(latest)
+                        ));
+                    } else if !busy || draft.is_some() {
                         if latest != run_id {
-                            conversation.push_str(&format!(
-                                r#"<a href="/ui/jobs/{}">Open latest turn</a>"#,
-                                html::attr(latest)
+                            notice = Some((
+                                "A newer turn exists. Review it above your draft before sending."
+                                    .into(),
+                                "error".into(),
                             ));
-                        } else if !active(state) {
-                            conversation.push_str(&format!(r#"<form method="post" action="/ui/jobs/submit" class="stack">{}<input type="hidden" name="agentId" value="{}"><input type="hidden" name="replyToRunId" value="{}"><label>Reply<textarea name="prompt" required maxlength="20000" placeholder="Continue this conversation…">{}</textarea></label><button class="primary">Send reply</button></form>"#,html::csrf_field(&session),html::attr(run["agent_id"].as_str().unwrap_or("")),html::attr(run_id),html::esc(draft.map_or("",|d|d.prompt.as_str()))));
                         }
+                        let button = if busy {
+                            r#"<button class="primary" disabled>Waiting for reply…</button>"#
+                        } else {
+                            r#"<button class="primary">Send reply</button>"#
+                        };
+                        conversation.push_str(&format!(r#"<form method="post" action="/ui/jobs/submit" class="stack">{}<input type="hidden" name="agentId" value="{}"><input type="hidden" name="replyToRunId" value="{}"><label>Reply<textarea name="prompt" required maxlength="20000" placeholder="Continue this conversation…">{}</textarea></label>{button}</form>"#,html::csrf_field(&session),html::attr(run["agent_id"].as_str().unwrap_or("")),html::attr(latest),html::esc(draft.map_or("",|d|d.prompt.as_str()))));
                     }
                     conversation.push_str(
                         r#"</section><script defer src="/assets/conversation.js"></script>"#,

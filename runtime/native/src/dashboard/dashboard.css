@@ -227,6 +227,7 @@ details.card[open] > summary { margin-bottom:12px; }
 .pairing p { max-width:48ch; }
 .comparison { font:600 clamp(18px,4vw,36px) ui-monospace,monospace; overflow-wrap:anywhere; letter-spacing:.06em; color:var(--focus); }
 @media(min-width:840px) {
+  .chat:has(> .thread) > .row:first-child { position:sticky; top:0; z-index:1; background:var(--bg); padding-block:12px; }
   .top { position:fixed; inset:0 auto 0 0; width:232px; display:flex; flex-flow:column nowrap; gap:24px; align-items:stretch; justify-content:flex-start; padding:30px 16px; border-right:1px solid var(--line); overflow:auto; }
   .top > form { margin-top:auto; }
   .tabs { display:grid; }

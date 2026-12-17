@@ -81,12 +81,14 @@ async function main() {
     await desktop.locator("article").getByText("Codex mock completed the task.", {exact:true}).waitFor({ timeout: 14000 });
 
     const mobile = await browser.newPage(devices["iPhone 13"]);
+    let savedDraft = {};
     await mobile.exposeFunction("mobileBridge", async message => {
       if (message.action === "received") return {};
+      if (message.action === "draft") { savedDraft = message.value; return {}; }
       if (message.action === "create") message.requestId = randomUUID();
       const reply = await phoneCall(message);
       assert.equal(reply.status, 200, message.action);
-      return message.action === "session" ? {...reply.body.value, mode:"paired",host:"Acceptance Mac"} : reply.body.value;
+      return message.action === "session" ? {...reply.body.value, mode:"paired",host:"Acceptance Mac",draft:savedDraft} : reply.body.value;
     });
     await mobile.addInitScript(() => Object.defineProperty(window,"webkit",{value:{
       messageHandlers:{harness:{postMessage:message=>window.mobileBridge(message)}}}}));
@@ -101,6 +103,14 @@ async function main() {
     await historyTab.goto(base + "/ui/jobs");
     await historyTab.getByLabel("New chat", {exact:true}).fill("A draft on the Mac");
     const original = await historyTab.locator(".chats a").first().getAttribute("href");
+    // Simulate a second Mac window that misses the phone update before submitting.
+    const stale = await browser.newPage();
+    stale.setDefaultTimeout(9000);
+    await stale.addInitScript({path:resolve("runtime/native/src/dashboard/conversation.js")});
+    await stale.goto(base + "/");
+    await stale.goto(base + original);
+    await stale.route(base + original, route => route.request().resourceType() === "fetch" ? route.abort() : route.continue());
+    await stale.getByLabel("Reply", {exact:true}).fill("Draft from a stale window");
     await mobile.getByRole("button",{name:"Send reply",exact:true}).click();
     await mobile.locator(".hr-timeline").getByText("Phone reply test",{exact:true}).waitFor({ timeout: 14000 });
     await desktop.locator("article").getByText("Phone reply test",{exact:true}).waitFor({ timeout: 14000 });
@@ -111,8 +121,40 @@ async function main() {
     assert.equal(await historyTab.getByLabel("New chat", {exact:true}).inputValue(),"A draft on the Mac");
     await historyTab.close();
     console.log("Passed automatic chat-list refresh without losing an independent draft.");
-    // New chat never carries over fields from Stop or a previous conversation.
     await desktop.getByRole("button", {name:"Send reply", exact:true}).waitFor({timeout:14000});
+    const latest = new URL(desktop.url()).pathname.split("/").pop();
+    // Hold the new turn open in this disposable workspace until the stale submission is rejected.
+    const turns = new DatabaseSync(join(state, "state.db"));
+    const setState = turns.prepare("UPDATE runs SET state=? WHERE id=?");
+    assert.equal(setState.run("waiting_input",latest).changes,1);
+    await stale.getByRole("button", {name:"Send reply", exact:true}).click();
+    await stale.getByText(/newer turn exists/).waitFor();
+    assert.ok(await stale.getByRole("button",{name:"Waiting for reply…"}).isDisabled());
+    setState.run("completed",latest);
+    turns.close();
+    await stale.getByRole("button",{name:"Send reply",exact:true}).waitFor();
+    assert.equal(await stale.locator("textarea").inputValue(),"Draft from a stale window");
+    assert.equal(await stale.locator('input[name="replyToRunId"]').inputValue(), latest, "Retry must target the turn shown at the end of the updated conversation");
+    assert.equal(await stale.locator("article").count(),2);
+    await stale.setViewportSize({width:1000,height:580});
+    await stale.getByRole("button",{name:"Send reply",exact:true}).click();
+    await stale.locator("article").getByText("Draft from a stale window",{exact:true}).waitFor();
+    assert.equal(await stale.locator("article").count(),3);
+    await stale.getByRole("button",{name:"Send reply",exact:true}).waitFor({timeout:14000});
+    await stale.waitForFunction(() => {
+      const thread = document.querySelector(".thread");
+      const last = thread.querySelector("article:last-of-type").getBoundingClientRect();
+      const form = thread.querySelector("form").getBoundingClientRect();
+      const header = document.querySelector(".chat > .row").getBoundingClientRect();
+      return header.top >= 0 && last.top >= header.bottom && last.bottom <= form.top && form.bottom <= innerHeight + 1;
+    }, null, {timeout:3000});
+    await stale.evaluate(() => { scrollTo(0,0); window.dispatchEvent(new Event("focus")); });
+    await stale.waitForTimeout(350);
+    assert.equal(await stale.evaluate(() => scrollY),0,"Updating a chat must not interrupt reading earlier replies");
+    await stale.close();
+    console.log("Passed recovery from a simultaneous phone reply and explicit retry of the Mac draft.");
+
+    // New chat never carries over fields from Stop or a previous conversation.
     await desktop.getByRole("link", {name:"New chat", exact:true}).click();
     const draft = desktop.getByLabel("New chat", {exact:true});
     const submit = desktop.locator('form[action="/ui/jobs/submit"]').filter({has:draft});

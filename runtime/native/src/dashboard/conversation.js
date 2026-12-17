@@ -6,8 +6,26 @@
   window.openHarnessConversationWatch = true;
 
   function conversation(doc) {
-    return doc.querySelector('main section.panel > section:has(> article)');
+    return doc.querySelector('main .chat > .thread:has(> article)');
   }
+
+  // Leave space for the sticky composer. Start at the prompt if a single answer fills the window.
+  function revealLatest(thread) {
+    const turn = thread?.querySelector(':scope > article:last-of-type');
+    if (!turn || document.querySelector('.approval, .notice') || location.hash) return;
+    const header = thread.parentElement.querySelector(':scope > .row');
+    const top = header && getComputedStyle(header).position === "sticky" ? header.offsetHeight : 0;
+    const bottom = thread.querySelector(':scope > form')?.getBoundingClientRect().top ?? innerHeight;
+    const rect = turn.getBoundingClientRect();
+    const offset = Math.min(rect.top - top - 12, rect.bottom - bottom + 16);
+    if (offset > 0) window.scrollBy(0, Math.ceil(offset));
+  }
+
+  // WebKit restores the previous scroll position when a running turn refreshes into a reply form.
+  window.addEventListener("pageshow", event => {
+    if (browsing || event.persisted || performance.getEntriesByType("navigation")[0]?.type === "back_forward") return;
+    requestAnimationFrame(() => revealLatest(conversation(document)));
+  });
 
   let checking = false;
   async function check() {
@@ -16,7 +34,10 @@
     checking = true;
     try {
       const number = new URLSearchParams(location.search).get("page");
-      const path = browsing && /^\d+$/.test(number) ? location.pathname + "?page=" + number : location.pathname;
+      // Rejected replies are rendered at the POST-only submit URL.
+      const path = browsing ? location.pathname + (/^\d+$/.test(number) ? "?page=" + number : "") :
+        current.dataset.latest || location.pathname;
+      if (!browsing && !jobPath.test(path)) return;
       const response = await fetch(path, { cache: "no-store", mode: "same-origin", redirect: "error" });
       if (!response.ok) return;
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
@@ -28,7 +49,8 @@
         return;
       }
       const updated = conversation(page);
-      const latest = updated?.querySelector(':scope > a[href]')?.getAttribute("href");
+      // The native window also injects this watcher on older dashboards.
+      const latest = updated?.dataset.latest || updated?.querySelector(':scope > a[href]')?.getAttribute("href");
       if (!latest || !jobPath.test(latest) || latest === location.pathname) return;
 
       const editing = [...document.querySelectorAll('textarea, select')].some(field =>
@@ -42,6 +64,8 @@
 
       // Keep focus and entered text while showing new turns and their results.
       const old = current.querySelectorAll(':scope > article');
+      const form = current.querySelector(':scope > form');
+      const following = form && old.length && old[old.length-1].getBoundingClientRect().bottom <= form.getBoundingClientRect().top;
       updated.querySelectorAll(':scope > article').forEach((turn, index) => {
         if (old[index]) {
           if (!old[index].isEqualNode(turn)) old[index].replaceWith(turn);
@@ -49,10 +73,17 @@
           current.insertBefore(turn, current.querySelector(':scope > form, :scope > a'));
         }
       });
-      const form = current.querySelector(':scope > form');
       if (form) {
-        // The coordinator rejects a reply while the newest turn is still running.
+        const busy = updated.dataset.busy === "true";
         form.elements.replyToRunId.value = latest.split('/').pop();
+        const submit = form.querySelector("button");
+        if (submit.disabled !== busy) {
+          submit.disabled = busy;
+          submit.textContent = busy ? "Waiting for reply…" : "Send reply";
+        }
+        current.dataset.latest = latest;
+        current.dataset.busy = updated.dataset.busy;
+        if (following) revealLatest(current);
       }
     } catch {
       // A sleeping Mac or an unavailable coordinator is retried on the next check.

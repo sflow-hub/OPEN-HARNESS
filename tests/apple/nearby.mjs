@@ -81,7 +81,18 @@ async function nearby(browser, device) {
   await button("Send reply").click();
   await button("Sending…").waitFor();
   assert.ok(await button("Sending…").isDisabled());
+  assert.equal(await input.isEditable(),false,"Edits to text in flight would be lost on receipt");
+  const browseWhileSending = device === "iPhone 13";
+  if (browseWhileSending) await button("Devices").click();
   releaseCreate();
+  if (browseWhileSending) {
+    await nextPoll();
+    await page.getByText(/Chats only/).waitFor();
+    releaseEvents();
+    await page.getByRole("navigation").getByRole("button",{name:"Chats"}).click();
+    await page.locator('[data-run="third"]').click();
+    await page.getByText("Two",{exact:true}).waitFor();
+  }
   await page.getByText("Slow reply",{exact:true}).waitFor();
   assert.equal(await page.locator(".hr-me").count(),3,"Queued reply retains both earlier turns");
   assert.equal(await page.getByText("Two",{exact:true}).count(),1);
@@ -111,9 +122,18 @@ async function nearby(browser, device) {
   assert.equal(await progress.count(),0);
   assert.equal(await page.getByText("Three",{exact:true}).count(),1);
   assert.equal(await page.locator(".hr-me").count(),3,"The server response replaces the pending reply once");
+  await input.fill("Unsent phone reply");
   await page.getByRole("navigation").getByRole("button",{name:"Chats"}).click();
   assert.equal(await page.locator("[data-run]").count(),1);
   await page.getByText("A test chat",{exact:true}).waitFor();
+  turns.push({...second,id:"fourth",prompt:"From the Mac",result:"Four"});
+  await page.locator('[data-run="fourth"]').click();
+  await page.getByText("Four",{exact:true}).waitFor();
+  assert.equal(await input.inputValue(),"Unsent phone reply","The draft should follow a chat updated on the Mac while browsing");
+  await page.reload();
+  await page.getByText("Four",{exact:true}).waitFor();
+  assert.equal(await input.inputValue(),"Unsent phone reply");
+  await input.fill("");
   await button("Approvals").click();
   await page.getByText(/Review requests on your Mac/).waitFor();
   await button("Devices").click();

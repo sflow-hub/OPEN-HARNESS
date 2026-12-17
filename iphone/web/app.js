@@ -51,7 +51,7 @@
   let pollInFlight = false;
   let returnFromConnection = null;
   let steering = false;
-  let creating = false;
+  let sendingKey = "";
   let deciding = false;
   let connecting = false;
 
@@ -92,7 +92,7 @@
   }
 
   function mutationsDisabled() {
-    return !connected || Boolean(pollError) || (cellularTest && route !== "cellular") || creating || steering || deciding;
+    return !connected || Boolean(pollError) || (cellularTest && route !== "cellular") || Boolean(sendingKey) || steering || deciding;
   }
 
   async function bridge(action, args = {}) {
@@ -393,7 +393,7 @@
   function draftField(label, key, placeholder) {
     const value = drafts[key] || "";
     const id = `hr-field-${key.replace(/\W/g, "-")}`;
-    return `<label for="${id}"><span>${escape(label)}</span><textarea id="${id}" name="message" maxlength="12000" required data-draft="${escape(key)}" placeholder="${escape(placeholder)}">${escape(value)}</textarea></label>`;
+    return `<label for="${id}"><span>${escape(label)}</span><textarea id="${id}" name="message" maxlength="12000" required${sendingKey === key ? " readonly" : ""} data-draft="${escape(key)}" placeholder="${escape(placeholder)}">${escape(value)}</textarea></label>`;
   }
 
   function featuredRun() {
@@ -464,7 +464,7 @@
   function chatsView() {
     const threads = new Map();
     for (const run of runs) {
-      const id = run.conversation_id || run.id;
+      const id = JSON.stringify([run.agent_id, run.conversation_id || run.id]);
       if (!threads.has(id)) threads.set(id, {...run});
       if (run.prompt) threads.get(id).prompt = run.prompt;
     }
@@ -532,9 +532,31 @@
     });
   }
 
-  function latestTurn(id) {
-    const thread = runById(id)?.conversation_id;
-    return thread ? runs.find(run => run.conversation_id === thread) : runById(id);
+  function latestTurn(id, previous = []) {
+    const prior = runById(id) || previous.find(run => run.id === id);
+    return prior?.conversation_id ? runs.find(run =>
+      run.agent_id === prior.agent_id && run.conversation_id === prior.conversation_id) : runById(id);
+  }
+
+  // A Mac can advance a chat while the phone is on another tab or the old turn leaves the list.
+  function followReplies(previous) {
+    const ids = new Set(Object.keys(drafts).filter(key => key.startsWith("reply-")).map(key => key.slice(6)));
+    if (view.screen === "run") ids.add(view.runId);
+    for (const id of ids) {
+      if (awaiting.has(id)) continue;
+      const latest = latestTurn(id, previous);
+      if (!latest || latest.id === id) continue;
+      const old = "reply-" + id, next = "reply-" + latest.id;
+      if (drafts[old] && !drafts[next]) {
+        drafts[next] = drafts[old];
+        delete drafts[old];
+        if (savedKey === old) rememberDraft(next);
+      }
+      if (view.screen !== "run" || view.runId !== id) continue;
+      const editor = main.querySelector("textarea[data-draft]");
+      if (editor?.dataset.draft === old) editor.dataset.draft = next;
+      view.runId = latest.id;
+    }
   }
 
   async function resumeChat(session) {
@@ -552,6 +574,7 @@
     if (reply) {
       savedKey = "reply-" + run.id;
       drafts[savedKey] = text;
+      if (savedKey !== key) rememberDraft(savedKey);
     }
     Object.assign(view, {screen:"run", runId:run.id, agentId:run.agent_id, origin:"activity",tab:"activity"});
     await fetchEvents(run.id);
@@ -696,7 +719,7 @@
           : ""
       }
       ${latest && latest.id !== run.id ? `<button class="hr-btn" data-run="${escape(latest.id)}">Open latest turn</button>` :
-        terminalStates.has(run.state) && latest ? `<form class="hr-form" data-form="continue">${draftField("Reply",replyKey,"Continue the conversation…")}${makeButton("send",creating ? "Sending…" : "Send reply","hr-btn",mutationsDisabled() || !(drafts[replyKey] || "").trim())}</form>` : ""}`;
+        terminalStates.has(run.state) && latest ? `<form class="hr-form" data-form="continue">${draftField("Reply",replyKey,"Continue the conversation…")}${makeButton("send",sendingKey === replyKey ? "Sending…" : "Send reply","hr-btn",mutationsDisabled() || !(drafts[replyKey] || "").trim())}</form>` : ""}`;
   }
 
   function approvalView() {
@@ -755,7 +778,7 @@
               `<label for="hr-agent-pick"><span>Agent</span><select id="hr-agent-pick" data-pick name="agent"${mutationsDisabled() ? " disabled" : ""}>${options}</select></label>`}
             ${draftField(modern ? "Message" : "Task", key, modern ? "What would you like help with?" : `What should ${agent?.name || "this agent"} do?`)}
             ${modern ? "" : '<p class="hr-sub">The coordinator queues this task when a run slot opens.</p>'}
-            ${makeButton("send", modern ? (creating ? "Sending…" : "Send") : creating ? "Queueing…" : `Queue run ${icon("diag")}`, "hr-btn", disabled)}
+            ${makeButton("send", modern ? (sendingKey === key ? "Sending…" : "Send") : sendingKey === key ? "Queueing…" : `Queue run ${icon("diag")}`, "hr-btn", disabled)}
           </form>`
           : '<p class="hr-empty">Add an agent on the desktop workspace before queuing a run.</p>'
       }`;
@@ -928,20 +951,10 @@
     if (activeGeneration !== generation) return;
     machines = Array.isArray(machinePage?.machines) ? machinePage.machines : [];
     agents = Array.isArray(agentPage.agents) ? agentPage.agents : [];
+    const previous = runs;
     const priorTurns = runById(view.runId)?.turns;
     runs = Array.isArray(runPage.runs) ? runPage.runs : [];
-    const latest = latestTurn(view.runId);
-    if (modern && latest && latest.id !== view.runId && view.screen === "run" && !creating && !steering && !awaiting.has(view.runId)) {
-      const old = "reply-" + view.runId, next = "reply-" + latest.id;
-      if (drafts[old] && !drafts[next]) {
-        drafts[next] = drafts[old];
-        delete drafts[old];
-        if (savedKey === old) rememberDraft(next);
-      }
-      const editor = main.querySelector("textarea[data-draft]");
-      if (editor?.dataset.draft === old) editor.dataset.draft = next;
-      view.runId = latest.id;
-    }
+    if (modern && !sendingKey && !steering) followReplies(previous);
     const watched = runById(view.runId);
     if (watched && priorTurns?.some(turn => turn.id === watched.id)) watched.turns = priorTurns;
     const watch = new Set(runs.filter(run => run.state === "waiting_approval").map(run => run.id));
@@ -972,7 +985,7 @@
         if (nearby && session.handoff) transfer = session;
       }
       await refreshLists();
-      if (transfer && activeGeneration === generation && !captureFieldFocus() && !drafts[savedKey] && !creating && !steering && view.screen !== "approval") await resumeChat(transfer);
+      if (transfer && activeGeneration === generation && !captureFieldFocus() && !drafts[savedKey] && !sendingKey && !steering && view.screen !== "approval") await resumeChat(transfer);
       if (activeGeneration === generation) pollError = "";
     } catch (error) {
       if (activeGeneration === generation) pollError = pollMessage(error);
@@ -1017,7 +1030,8 @@
     if (!connected && (wasConnected || grantLost)) {
       generation++;
       pollInFlight = false;
-      creating = steering = deciding = false;
+      sendingKey = "";
+      steering = deciding = false;
       if (grantLost) clearIdentityState();
     }
     pollError = "";
@@ -1082,7 +1096,7 @@
     mutationError = "";
     generation++;
     pollInFlight = false;
-    creating = false;
+    sendingKey = "";
     steering = false;
     deciding = false;
     try {
@@ -1111,7 +1125,7 @@
     const agentId = previous?.agent_id || select?.value || view.agentId;
     const prompt = field?.value.trim();
     if (mutationsDisabled() || !prompt || !agentId) return;
-    creating = true;
+    sendingKey = field.dataset.draft;
     mutationError = "";
     render({ force: true });
     const activeGeneration = generation;
@@ -1122,8 +1136,8 @@
       if (typeof run?.id !== "string" || !run.id || run.agent_id !== agentId || typeof run.state !== "string") {
         throw new Error("Delivery is unconfirmed. Check your conversation before sending again.");
       }
-      delete drafts[field.dataset.draft];
-      if (savedKey === field.dataset.draft) { rememberDraft(savedKey); flushDraft(); }
+      delete drafts[sendingKey];
+      if (savedKey === sendingKey) { rememberDraft(savedKey); flushDraft(); }
       // Creation returns only the new turn. Keep the thread visible until
       // the transcript arrives, which can take another round trip on cellular.
       if (previous?.conversation_id && previous.turns?.at(-1)?.id === previous.id &&
@@ -1133,6 +1147,12 @@
       upsertRun(run);
       eventCache.delete(run.id);
       eventCursors.delete(run.id);
+      // A slow receipt must not pull someone back out of another chat or tab.
+      if (main.querySelector("textarea[data-draft]")?.dataset.draft !== sendingKey) {
+        await acknowledge(run);
+        if (activeGeneration === generation) announce(modern ? "Message sent" : "Run queued");
+        return;
+      }
       navigate(
         { screen: "run", tab: "activity", agentId, runId: run.id, origin: "activity" },
         modern ? "Message sent" : "Run queued",
@@ -1152,7 +1172,7 @@
       mutationError = error.message;
       render({ force: true });
     } finally {
-      if (activeGeneration === generation) { creating = false; render(); }
+      if (activeGeneration === generation) { sendingKey = ""; render(); }
     }
   }
 
