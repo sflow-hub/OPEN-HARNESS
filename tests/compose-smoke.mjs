@@ -489,8 +489,14 @@ console.log(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), write
   assert.doesNotMatch(JSON.stringify(requests), /api-credential-fixture-only/);
   assert.ok(mainRequests.some(body => body.messages.some(message => message.role === 'tool' && message.tool_call_id === 'compose-terminal' && /tool_disabled|does not exist/.test(String(message.content)))), 'Ungrantable fixture tool calls must be rejected by the real dispatch policy.');
   console.log('Verifying manual approval denial and approval against actual terminal effects.');
+  const operatorHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const { profile: approvalProfile } = await api(`/v1/agents/${agentId}/profile`);
-  await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...approvalProfile, allowedTools: ['terminal', 'mcp__open_harness__task'], credentialGrants: [] });
+  const terminalDraft = { ...approvalProfile, allowedTools: ['terminal', 'mcp__open_harness__task'], credentialGrants: [] };
+  const unconfirmed = await fetch(endpoint + `/api/local/v1/agents/${agentId}/profile`, { method: 'PUT', signal: AbortSignal.timeout(timing.requestMs), headers: operatorHeaders, body: JSON.stringify(terminalDraft) });
+  assert.equal(unconfirmed.status, 400);
+  assert.match((await unconfirmed.json()).error, /Confirm terminal access/);
+  assert.deepEqual((await api(`/v1/agents/${agentId}/profile`)).profile, approvalProfile);
+  await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...terminalDraft, terminalConsent: true });
   const approvalRuns = [];
   for (const decision of ['deny', 'approve']) {
     await nodeIn('open-harness', "import fs from 'node:fs'; fs.chmodSync('/data/shared/compose-verified.txt',0o600); console.log('{}');");
@@ -506,7 +512,6 @@ console.log(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), write
   const { profile: afterApproval } = await api(`/v1/agents/${agentId}/profile`);
   saved = await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...approvalProfile, revision: afterApproval.revision });
   console.log('Checking workspace and project folder access through real Compose mounts.');
-  const operatorHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const mountedFolders = snapshot => snapshot.events.find(event => event.type === 'profile.applied').payload.computer.folders.map(folder => `${folder.scope || 'workspace'}:${folder.name}:${folder.mode}`);
   // Folders saved on the agent above were moved into the workspace Folders list with the same access.
   assert.deepEqual(saved.profile.computer.folders, []);
