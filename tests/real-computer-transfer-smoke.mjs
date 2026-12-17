@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { containerStateKey } from '../runtime/hermes.ts';
+import { HERMES_IMAGE as image, RUNTIME_CONTRACT, RUNTIME_LABEL } from '../runtime/readiness.ts';
 import { desktopResourcePaths, runningDesktopContainer } from '../runtime/computer-runtime.ts';
 
 assert.equal(process.env.OPEN_HARNESS_REAL_COMPUTER_TRANSFER, '1', 'Set OPEN_HARNESS_REAL_COMPUTER_TRANSFER=1 on an isolated Linux Docker host.');
@@ -17,7 +18,7 @@ const repository = resolve(import.meta.dirname, '..'), root = mkdtempSync(join(p
 const state = join(root, 'coordinator'), runnerState = join(root, 'runner'), agentId = `transfer-${process.pid}`;
 const cookie = `COOKIE_${crypto.randomUUID()}`, storage = `STORAGE_${crypto.randomUUID()}`, file = `PRIVATE_${crypto.randomUUID()}`;
 const forbidden = [cookie, storage, file, ...[cookie, storage, file].map(value => Buffer.from(value).toString('base64'))];
-const image = process.env.OPEN_HARNESS_HERMES_IMAGE || 'open-harness-hermes:2026.9.11', exec = promisify(execFile), logs = [], children = [], observations = [];
+const exec = promisify(execFile), logs = [], children = [], observations = [];
 let endpoint, token, database, failure, evidence, seed = true, spoolSamples = 0, sealedCompletions = 0;
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const command = async (name, args) => (await exec(name, args, { cwd: repository, timeout: 30000, maxBuffer: 5000000, encoding: 'utf8' })).stdout.trim();
@@ -77,7 +78,7 @@ const move = async (profile, machineId) => {
 };
 console.log(`Computer transfer acceptance artifacts: ${root}`);
 try {
-  const imageInfo = JSON.parse(await command('docker', ['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels['dev.openharness.runtime'], '11');
+  const imageInfo = JSON.parse(await command('docker', ['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels[RUNTIME_LABEL], String(RUNTIME_CONTRACT));
   const free = createServer(), port = await listen(free); await new Promise(resolve => free.close(resolve)); endpoint = `http://127.0.0.1:${port}`;
   const webPort = await listen(web), proxyPort = await listen(proxy);
   processChild('coordinator', ['--import', 'tsx', 'runtime/service.ts'], { OPEN_HARNESS_STATE_DIR: state, OPEN_HARNESS_PORT: String(port), OPEN_HARNESS_BIND: '127.0.0.1', OPEN_HARNESS_ALLOW_LOOPBACK_PAIRING: '1' });

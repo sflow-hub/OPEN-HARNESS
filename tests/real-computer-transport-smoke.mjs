@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { DatabaseSync } from 'node:sqlite';
 import { containerStateKey, runningAgentContainer } from '../runtime/hermes.ts';
+import { HERMES_IMAGE as image, RUNTIME_CONTRACT, RUNTIME_LABEL } from '../runtime/readiness.ts';
 import { runningDesktopContainer } from '../runtime/computer-runtime.ts';
 import { DESKTOP_STREAM_HELPER } from '../runtime/desktop-stream-helper.ts';
 
@@ -17,7 +18,7 @@ assert.equal(process.env.OPEN_HARNESS_REAL_COMPUTER_TRANSPORT, '1', 'Set OPEN_HA
 assert.equal(process.platform, 'linux'); assert.notEqual(process.env.OPEN_HARNESS_MOCK, '1');
 const repository = resolve(import.meta.dirname, '..'), root = mkdtempSync(join(process.env.OPEN_HARNESS_SMOKE_DIR || tmpdir(), 'computer-transport-'));
 const state = join(root, 'coordinator'), runnerState = join(root, 'runner'), agentId = `computer-${process.pid}`, marker = `PTY_${process.pid}_VERIFIED`, cliMarker = `CLI_${process.pid}_INSTALLED`;
-const image = process.env.OPEN_HARNESS_HERMES_IMAGE || 'open-harness-hermes:2026.9.11', exec = promisify(execFile), logs = [], sockets = [], children = [], terminalDiagnostics = [];
+const exec = promisify(execFile), logs = [], sockets = [], children = [], terminalDiagnostics = [];
 let token, endpoint, coordinator, runner, profile, database, failure, evidence;
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const command = async (name, args) => (await exec(name, args, { cwd: repository, timeout: 30000, maxBuffer: 5000000, encoding: 'utf8' })).stdout.trim();
@@ -56,7 +57,7 @@ const web = createServer((req, res) => {
 const listen = server => new Promise(resolve => server.listen(0, '0.0.0.0', () => resolve(server.address().port)));
 console.log(`Computer transport acceptance artifacts: ${root}`);
 try {
-  const imageInfo = JSON.parse(await command('docker', ['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels['dev.openharness.runtime'], '11');
+  const imageInfo = JSON.parse(await command('docker', ['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels[RUNTIME_LABEL], String(RUNTIME_CONTRACT));
   const free = createServer(), port = await listen(free); await new Promise(resolve => free.close(resolve)); endpoint = `http://127.0.0.1:${port}`;
   const webPort = await listen(web); await startCoordinator(port);
   const pairing = await request('/v1/machines', 'POST', { name: 'Computer transport fixture', platform: 'linux', coordinatorUrl: 'https://computer-fixture.invalid' });

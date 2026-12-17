@@ -9,13 +9,14 @@ import { join, relative, resolve, sep } from 'node:path';
 import { draftProfile } from '../lib/agent-profile.ts';
 import { desktopResourcePaths, ensureDesktopContainerAsync, stopDesktopContainer } from '../runtime/computer-runtime.ts';
 import { containerStateKey, ensureContainerAsync, stopAgentContainers } from '../runtime/hermes.ts';
+import { HERMES_IMAGE as image, RUNTIME_CONTRACT, RUNTIME_LABEL } from '../runtime/readiness.ts';
 import { prepareProfile } from '../runtime/profile-runtime.ts';
 import { DESKTOP_HELPER } from '../runtime/desktop-helper.ts';
 
 assert.equal(process.env.OPEN_HARNESS_REAL_BROWSER_MIGRATION, '1', 'Set OPEN_HARNESS_REAL_BROWSER_MIGRATION=1 on an isolated Linux Docker host.');
 assert.equal(process.platform, 'linux'); assert.notEqual(process.env.OPEN_HARNESS_MOCK, '1');
 const root = mkdtempSync(join(process.env.OPEN_HARNESS_SMOKE_DIR || tmpdir(), 'browser-migration-'));
-const image = process.env.OPEN_HARNESS_HERMES_IMAGE || 'open-harness-hermes:2026.9.11', id = `migration-${randomUUID().slice(0, 8)}`;
+const id = `migration-${randomUUID().slice(0, 8)}`;
 const profile = draftProfile({ id, name: 'Legacy migration fixture', role: 'Acceptance', description: '', tone: 0, instructions: '', memory: [] }); profile.computer.desktop = 'virtual';
 const privateHome = join(root, 'agents', id, 'private'), legacy = join(privateHome, '.config/chromium'), paths = desktopResourcePaths(id, root, profile.computer);
 const cookie = `COOKIE_${randomUUID()}`, storage = `STORAGE_${randomUUID()}`, note = 'Later agent files must survive browser migration.', observations = [];
@@ -43,7 +44,7 @@ const visit = async (container, port, path) => {
 };
 console.log(`Browser migration acceptance artifacts: ${root}`);
 try {
-  const imageInfo = JSON.parse(docker(['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels['dev.openharness.runtime'], '11');
+  const imageInfo = JSON.parse(docker(['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels[RUNTIME_LABEL], String(RUNTIME_CONTRACT));
   prepareProfile(root, profile, profile.model, { environment: () => ({}) }, 'fixture-token', 'fixture-run');
   mkdirSync(privateHome, { recursive: true, mode: 0o700 }); mkdirSync(join(root, 'shared'), { recursive: true, mode: 0o700 }); writeFileSync(join(privateHome, 'agent-note.txt'), note);
   await new Promise(resolve => web.listen(0, '0.0.0.0', resolve)); const port = web.address().port;

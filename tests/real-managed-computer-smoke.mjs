@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { WebSocket } from 'ws';
 import { containerStateKey, runningAgentContainer } from '../runtime/hermes.ts';
+import { HERMES_IMAGE as image, RUNTIME_CONTRACT, RUNTIME_LABEL } from '../runtime/readiness.ts';
 import { runningDesktopContainer } from '../runtime/computer-runtime.ts';
 
 assert.equal(process.env.OPEN_HARNESS_REAL_MANAGED_COMPUTER, '1', 'Set OPEN_HARNESS_REAL_MANAGED_COMPUTER=1 on an isolated Linux Docker host.');
@@ -18,7 +19,7 @@ assert.equal(process.platform, 'linux'); assert.notEqual(process.env.OPEN_HARNES
 const repository = resolve(import.meta.dirname, '..'), root = mkdtempSync(join(process.env.OPEN_HARNESS_SMOKE_DIR || tmpdir(), 'managed-computer-'));
 const paired = process.env.OPEN_HARNESS_REAL_MANAGED_COMPUTER_PAIRED === '1';
 const state = join(root, 'coordinator'), runnerState = join(root, 'runner'), executionState = paired ? runnerState : state, agentId = `computer-mcp-${process.pid}`, toolName = 'mcp__open_harness__computer';
-const image = process.env.OPEN_HARNESS_HERMES_IMAGE || 'open-harness-hermes:2026.9.11', exec = promisify(execFile), logs = [], requests = [], pageReads = [], decisions = [];
+const exec = promisify(execFile), logs = [], requests = [], pageReads = [], decisions = [];
 let coordinator, runner, endpoint, token, pageOrigin, failure, providerFailure, snapshot, database, providerImage, humanSocket, handoffWaiting = false, handoffResuming = false, continuationRead = false;
 const humanMarker = `HUMAN_RESULT_${process.pid}`, handoffPrompt = 'MANAGED_COMPUTER_HANDOFF: Inspect the computer, then continue this task after the human saves handoff-proof.txt.';
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -65,7 +66,7 @@ const api = async (path, method = 'GET', body) => {
 };
 console.log(`Managed computer MCP acceptance artifacts: ${root}`);
 try {
-  const imageInfo = JSON.parse(await command('docker', ['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels['dev.openharness.runtime'], '11');
+  const imageInfo = JSON.parse(await command('docker', ['image', 'inspect', image]))[0]; assert.equal(imageInfo.Config.Labels[RUNTIME_LABEL], String(RUNTIME_CONTRACT));
   const providerPort = await listen(provider, '0.0.0.0'), gateway = await command('docker', ['network', 'inspect', 'bridge', '-f', '{{(index .IPAM.Config 0).Gateway}}']); assert.match(gateway, /^\d+\.\d+\.\d+\.\d+$/); pageOrigin = `http://${gateway}:${providerPort}`;
   const reservation = createServer(), port = await listen(reservation); await new Promise(resolve => reservation.close(resolve)); endpoint = `http://127.0.0.1:${port}`;
   coordinator = spawn(process.execPath, ['--import', 'tsx', 'runtime/service.ts'], { cwd: repository, env: { ...process.env, OPEN_HARNESS_MOCK: '0', OPEN_HARNESS_DISABLE_OS_VAULT: '1', OPEN_HARNESS_STATE_DIR: state, OPEN_HARNESS_PORT: String(port), OPEN_HARNESS_BIND: paired ? '0.0.0.0' : '127.0.0.1', OPEN_HARNESS_ALLOW_LOOPBACK_PAIRING: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
