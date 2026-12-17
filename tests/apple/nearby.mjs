@@ -16,7 +16,7 @@ async function nearby(browser, device) {
   const delayCreate = new Promise(resolve=>{releaseCreate=resolve;});
   const delayEvents = new Promise(resolve=>{releaseEvents=resolve;});
   let state="new", draft={}, handoff="first", opened=0, calls=0;
-  let useRelay=false, cellularTest=false;
+  let useRelay=false, cellularTest=false, eventsUnavailable=false;
   const creates=[], receipts=[];
   function session() {
     return state==="new" ? {canFind:true,canEnterCode:true,mode:"https"} :
@@ -46,8 +46,12 @@ async function nearby(browser, device) {
       case "received":receipts.push(msg.requestId);return {ok:true};
       case "events":
         if(msg.id==="third") await delayEvents;
-        const events=streaming && msg.id==="third" && !msg.after
-          ? [{type:"message.delta",seq:1,payload:{text:"Three"}}] : [];
+        if (eventsUnavailable) throw Error("The desktop is offline or unreachable.");
+        const events=[];
+        if(streaming && msg.id==="third") {
+          if(!msg.after) events.push({type:"message.delta",seq:1,payload:{text:"Thr"}});
+          if(msg.after<2 && turns[2].state==="completed") events.push({type:"message.delta",seq:2,payload:{text:"ee"}});
+        }
         return {run:turns.find(t=>t.id===msg.id),turns,events};
       case "draft":draft=msg.value;return {};
       case "opened":assert.equal(msg.id,"first");handoff="";opened++;return {};
@@ -126,12 +130,27 @@ async function nearby(browser, device) {
   await button("Connection, offline").waitFor();
   assert.equal(await progress.count(),0);
   await inChat(button("Retry"));
+  await button("Retry").click();
+  await nextPoll();
+  assert.equal(await button("Retry").count(),1,"Retry must become available again while still offline");
   state="paired";
   await inChat(progress.filter({hasText:"Working on your reply…"}));
   streaming=true;
-  await inChat(page.getByText("Three",{exact:true}));
+  await inChat(page.getByText("Thr",{exact:true}));
   assert.equal(await progress.count(),0);
+  state="offline";
+  await button("Connection, offline").waitFor();
+  await nextPoll();
+  assert.equal(await page.getByText("Thr",{exact:true}).count(),1);
   Object.assign(turns[2],{state:"completed",result:"Three"});
+  // The run list can reconnect before the event stream catches up.
+  eventsUnavailable=true;
+  state="paired";
+  await page.getByText("Three",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Thr",{exact:true}).count(),0,"The partial and final answer must not appear together");
+  assert.ok(await button("Send reply").isDisabled());
+  eventsUnavailable=false;
+  await button("Connection, online").waitFor();
   await button("Send reply").waitFor();
   assert.equal(await progress.count(),0);
   assert.equal(await page.getByText("Three",{exact:true}).count(),1);

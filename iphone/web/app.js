@@ -375,9 +375,11 @@
         }
       }
     }
+    const finalText = String(result || "").trim();
+    // After a partial reconnect the finished run can arrive before its remaining deltas.
+    if (stream && finalText && finalText.startsWith(stream.trim())) stream = String(result);
     flush();
     // A stream can include progress paragraphs before the final answer returned by the run.
-    const finalText = String(result || "").trim();
     const streamed = lastAnswer.trim();
     if (finalText && streamed !== finalText && !streamed.endsWith("\n" + finalText)) {
       addAnswer(String(result));
@@ -1349,11 +1351,16 @@
       case "connect":
         handleConnect(btn.dataset.act).catch(() => {});
         break;
-      case "retry":
+      case "retry": {
+        const label = btn.textContent;
         btn.disabled = true;
         btn.textContent = "Checking…";
-        (connected || mode === "paired" ? poll() : boot()).catch(() => {});
+        (connected || mode === "paired" ? poll() : boot()).catch(() => {}).finally(() => {
+          // An unchanged offline view reuses this button across failed checks.
+          if (btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+        });
         break;
+      }
       case "disconnect":
         handleDisconnect().catch(() => {});
         break;

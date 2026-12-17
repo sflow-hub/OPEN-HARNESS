@@ -8,7 +8,7 @@ static NSString *desktop, *invite;
 static NSString *state = @"unknown";
 static BOOL ambiguous = NO, reject = NO, keyLocked = NO;
 static int checks;
-static BOOL capacity = NO, relay = NO, testingCellular = NO;
+static BOOL capacity = NO, relay = NO, testingCellular = NO, noPath = NO;
 static NSString *relayURL=@"https://usw1-1.relay.n0.iroh-canary.iroh.link./";
 static void check(BOOL ok, NSString *where) {
     checks++;
@@ -63,12 +63,13 @@ OHPhone *oh_phone_new(const uint8_t *seed, const char *target, BOOL cellular) {
     check(seed && seed[0] == 0x42 && [desktop isEqual:[NSString stringWithUTF8String:target]],
           @"stored seed and intended desktop used");
     testingCellular=cellular;
-    return &fixture;
+    return noPath ? NULL : &fixture;
 }
-char *oh_phone_id(const OHPhone *phone) {
-    return strdup("b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000");
+NSString *oh_phone_fingerprint(const uint8_t *seed) {
+    return seed && seed[0]==0x42 ? @"b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000" : nil;
 }
 char *oh_phone_call(const OHPhone *phone, const char *s) {
+    if (!phone) return NULL;
     NSData *packet = [[NSString stringWithUTF8String:s] dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *req = [NSJSONSerialization JSONObjectWithData:packet options:0 error:NULL];
     @synchronized(requests) {
@@ -289,13 +290,25 @@ int main(void) {
         p=[PairedPhone new];
         status=session(p);
         check(![status[@"cellularTest"] boolValue] && [status[@"useRelay"] boolValue] && !testingCellular,@"cold reopen uses automatic routing");
+        NSString *fingerprint=status[@"fingerprint"];
         call(p,startTest,nil);
         ambiguous=YES;
         status=session(p);
         check([status[@"state"] isEqual:@"offline"] && [status[@"cellularTest"] boolValue] && ![status[@"route"] length],@"unverified test stays offline");
+        noPath=YES;
+        for (int i=0;i<3;i++) {
+            status=session(p);
+            check([status[@"state"] isEqual:@"offline"] && [status[@"fingerprint"] isEqual:fingerprint] && fingerprint.length==71,
+                  @"an unavailable transport keeps the same pairing fingerprint through repeated offline polls");
+            check(![status[@"connected"] boolValue] && ![status[@"draft"] count] && ![status[@"route"] length],
+                  @"an offline identity is not an authenticated session");
+        }
+        noPath=NO;
         call(p,@{@"action":@"cellularTest",@"enabled":@NO},nil);
         ambiguous=NO;
-        check([session(p)[@"connected"] boolValue] && !testingCellular,@"end test restores automatic connection");
+        status=session(p);
+        check([status[@"connected"] boolValue] && !testingCellular && [status[@"fingerprint"] isEqual:fingerprint] &&
+              [status[@"draft"] isEqual:draft],@"reconnect restores the same pairing and draft");
         relay=NO;
         status=session(p);
         check(![status[@"useRelay"] boolValue] && !saved()[@"relay"],@"Mac disabling remote access clears relay");

@@ -5,7 +5,7 @@
 
 typedef struct OHPhone OHPhone;
 extern OHPhone *oh_phone_new(const uint8_t *, const char *, BOOL);
-extern char *oh_phone_id(const OHPhone *);
+extern NSString *oh_phone_fingerprint(const uint8_t *);
 extern char *oh_phone_call(const OHPhone *, const char *);
 extern void oh_phone_string_free(char *);
 extern void oh_phone_free(OHPhone *);
@@ -130,10 +130,10 @@ static BOOL validOrigin(id raw) {
     });
     reply(@{@"connected" : @NO, @"host" : @"", @"mode" : @"https"}, nil);
 }
-- (void)call:(NSDictionary *)req then:(void (^)(NSDictionary *, NSString *))done {
+- (void)call:(NSDictionary *)req then:(void (^)(NSDictionary *))done {
     NSData *bytes = [NSJSONSerialization dataWithJSONObject:req options:NSJSONWritingSortedKeys error:nil];
     if (!bytes || bytes.length > 128 * 1024) {
-        done(@{@"ok" : @NO, @"error" : @"Request exceeds the phone limit.", @"status" : @400}, nil);
+        done(@{@"ok" : @NO, @"error" : @"Request exceeds the phone limit.", @"status" : @400});
         return;
     }
     NSString *json = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
@@ -151,8 +151,7 @@ static BOOL validOrigin(id raw) {
               address=[address stringByAppendingFormat:@"|%@",identity[@"relay"]];
           self.handle = oh_phone_new([identity[@"seed"] bytes], address.UTF8String, cellular);
       }
-      NSString *peer = takeString(oh_phone_id(self.handle));
-      NSString *result = takeString(oh_phone_call(self.handle, json.UTF8String));
+      NSString *result = self.handle ? takeString(oh_phone_call(self.handle, json.UTF8String)) : nil;
       NSDictionary *frame =
           result ? [NSJSONSerialization JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding]
                                                    options:0
@@ -160,10 +159,10 @@ static BOOL validOrigin(id raw) {
                  : nil;
       dispatch_async(dispatch_get_main_queue(), ^{
         if (epoch != self.epoch) {
-            done(@{@"ok" : @NO, @"status" : @409, @"error" : @"Pairing changed."}, nil);
+            done(@{@"ok" : @NO, @"status" : @409, @"error" : @"Pairing changed."});
             return;
         }
-        done([frame isKindOfClass:NSDictionary.class] ? frame : nil, peer);
+        done([frame isKindOfClass:NSDictionary.class] ? frame : nil);
       });
     });
 }
@@ -178,7 +177,7 @@ static BOOL validOrigin(id raw) {
         reply(nil,@"Unlock your iPhone to save this connection.");return;
     }
     self.epoch++;
-    [self call:@{@"action":@"nearbyPair"} then:^(NSDictionary *frame,NSString *peer){
+    [self call:@{@"action":@"nearbyPair"} then:^(NSDictionary *frame){
         NSString *code=frame[@"comparison"];
         if(![frame[@"ok"] isEqual:@YES]||![code isKindOfClass:NSString.class]||code.length!=9||![frame[@"value"][@"state"] isEqual:@"pending"]){
             [self forget:^(id result,NSString *error){reply(nil,error?:@"Pairing didn’t start. On the Mac, choose Devices → Add iPhone and try again.");}];
@@ -242,7 +241,7 @@ static BOOL validOrigin(id raw) {
         invite ? @{@"action" : @"pair", @"invite" : invite, @"name" : @"iPhone"} : @{@"action" : @"session"};
     NSUInteger epoch = self.epoch;
     [self call:req
-          then:^(NSDictionary *frame, NSString *fingerprint) {
+          then:^(NSDictionary *frame) {
             if (epoch != self.epoch) {
                 reply(nil, @"Pairing changed.");
                 return;
@@ -296,6 +295,8 @@ static BOOL validOrigin(id raw) {
                 [clear removeObjectForKey:@"draft"];
                 [self save:clear];
             }
+            // The same saved pairing must remain recognizable even when no socket can be opened.
+            NSString *fingerprint = oh_phone_fingerprint([self.saved[@"seed"] bytes]);
             NSMutableArray *groups = [NSMutableArray array];
             if (hexID(fingerprint))
                 for (NSUInteger i = 0; i < 64; i += 8)
@@ -322,7 +323,7 @@ static BOOL validOrigin(id raw) {
     NSString *action = message[@"action"];
     if([action isEqual:@"cancelPairing"] && self.saved[@"comparison"]){
         NSUInteger epoch=self.epoch;
-        [self call:@{@"action":@"cancelPairing"} then:^(NSDictionary *frame,NSString *fingerprint){
+        [self call:@{@"action":@"cancelPairing"} then:^(NSDictionary *frame){
             if(epoch!=self.epoch){reply(nil,@"Pairing changed.");return;}
             [self forget:reply];
         }];
@@ -431,14 +432,18 @@ static BOOL validOrigin(id raw) {
     }
     NSUInteger epoch = self.epoch;
     [self call:req
-          then:^(NSDictionary *frame, NSString *fingerprint) {
+          then:^(NSDictionary *frame) {
             if (epoch != self.epoch) {
                 reply(nil, @"Pairing changed.");
                 return;
             }
             if (!frame) {
-                reply(nil, digest ? @"Delivery is unconfirmed. Retry the same request to check its receipt."
-                                  : @"The desktop is offline or unreachable.");
+                if ([action isEqual:@"create"]) {
+                    reply(nil, @"Delivery is unconfirmed. When you’re online, send the same message again without editing it. If your Mac already received it, it won’t run twice.");
+                } else {
+                    reply(nil, digest ? @"Delivery is unconfirmed. Retry the same request to check its receipt."
+                                      : @"The desktop is offline or unreachable.");
+                }
                 return;
             }
             if (digest && ![frame[@"ok"] isEqual:@YES] && [frame[@"status"] integerValue] >= 400 &&

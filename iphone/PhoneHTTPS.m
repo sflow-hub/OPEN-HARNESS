@@ -36,7 +36,6 @@ static NSString *hexBytes(const uint8_t *bytes, size_t length) {
 void *oh_phone_new(const uint8_t *seed, const char *origin, BOOL cellular) {
     if (!seed || !origin) return NULL;
     OHTransport *link = [OHTransport new];
-    link.credential = hexBytes(seed, 32);
     if(strncmp(origin,"nearby|",7)==0){
         if(cellular){
             NSArray *parts=[[NSString stringWithUTF8String:origin] componentsSeparatedByString:@"|"];
@@ -49,6 +48,7 @@ void *oh_phone_new(const uint8_t *seed, const char *origin, BOOL cellular) {
         return (__bridge_retained void *)link;
     }
     if(cellular)return NULL;
+    link.credential = hexBytes(seed, 32);
     link.url = [[NSURL URLWithString:[NSString stringWithUTF8String:origin]] URLByAppendingPathComponent:@"phone/request"];
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.HTTPCookieStorage = nil;
@@ -59,12 +59,12 @@ void *oh_phone_new(const uint8_t *seed, const char *origin, BOOL cellular) {
     link.session = [NSURLSession sessionWithConfiguration:cfg delegate:[OHNoRedirect new] delegateQueue:nil];
     return (__bridge_retained void *)link;
 }
-char *oh_phone_id(const void *ptr) {
-    if (!ptr) return NULL;
-    OHTransport *link = (__bridge OHTransport *)ptr;
+NSString *oh_phone_fingerprint(const uint8_t *seed) {
+    if (!seed) return nil;
+    NSString *credential = hexBytes(seed, 32);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(link.credential.UTF8String, (CC_LONG)link.credential.length, digest);
-    return strdup(hexBytes(digest, sizeof(digest)).UTF8String);
+    CC_SHA256(credential.UTF8String, (CC_LONG)credential.length, digest);
+    return hexBytes(digest, sizeof(digest));
 }
 char *oh_phone_call(const void *ptr, const char *json) {
     if (!ptr || !json) return NULL;
