@@ -42,6 +42,9 @@ if tool == 'dpkg-query':
     print(''.join(f'ii  {name} {version}\\n' for name, version in sorted(state['installed'].items())), end='')
 elif tool == 'apt-cache':
     print(state['policy'], end='')
+elif tool == 'apt-get' and state.get('package_errors'):
+    print(state['package_errors'].pop(0), file=sys.stderr)
+    code = 100
 elif 'update' in args:
     value = state['update'].get('snapshot' if snapshot else 'live', 0)
     if isinstance(value, list):
@@ -199,6 +202,40 @@ class SnapshotHelper(unittest.TestCase):
         final = json.loads((self.dir / 'state.json').read_text())
         self.assertEqual(final['calls'][len(state['calls']):], [['apt-get', 'update']])
         self.assertEqual(final['installed'], state['installed'])
+
+    def test_package_retries_are_bounded_and_keep_the_original_pins(self):
+        self.sources.write_text(SOURCES.replace('http://ports.ubuntu.com/ubuntu-ports/',
+                                                f'https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}/'))
+        state = self.dir / 'state.json'
+        url = f'https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}/pool/main/c/curl/curl_1_amd64.deb'
+        failure = f'E: Failed to fetch {url}  503  Service Unavailable [IP: 127.0.0.1 443]'
+        disconnected = f'E: Failed to fetch {url}  Connection failed [IP: 127.0.0.1 443]'
+        summary = 'E: Unable to fetch some archives, maybe run apt update or try with --fix-missing?'
+        for action in ('install', 'build-dep'):
+            args = [action, 'curl=1']
+            command = ['apt-get', '-y', '--no-install-recommends', *args]
+            retry = ['apt-get', '-o', 'Acquire::Retries=0', *command[1:]]
+            error = f'{failure}\n{summary}'
+            if action == 'build-dep':
+                error += '\nE: Failed to process build dependencies'
+            for failures, status, calls in [
+                ([], 0, [command]),
+                ([error.replace('503', '502')], 0, [command, ['sleep', '60'], retry]),
+                ([disconnected + '\n' + error, error], 0, [command, ['sleep', '60'], retry, ['sleep', '180'], retry]),
+                ([error] * 3, 100, [command, ['sleep', '60'], retry, ['sleep', '180'], retry]),
+                ([error, 'E: Hash Sum mismatch'], 100, [command, ['sleep', '60'], retry]),
+                ([error.replace('503', '404')], 100, [command]),
+                ([error.replace('snapshot.ubuntu.com', 'example.test')], 100, [command]),
+                ([error + '\nE: Hash Sum mismatch'], 100, [command]),
+                (['E: The repository is not signed.'], 100, [command]),
+                (['E: Sub-process /usr/bin/dpkg returned an error code (1)'], 100, [command]),
+            ]:
+                with self.subTest(action=action, failures=failures):
+                    state.write_text(json.dumps({'calls': [], 'package_errors': failures, 'installed': {}, 'ignore': []}))
+                    result = subprocess.run(['sh', str(HELPER), '--packages', *args], env=self.env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(json.loads(state.read_text())['calls'], calls)
 
     def test_invalid_signature_is_not_retried_or_repaired(self):
         result, state, apt = self.run_helper(update={'snapshot': ['E: The repository is not signed.']})

@@ -136,6 +136,9 @@ class DockerfilePolicy(unittest.TestCase):
             first = self.runs(stage)[0]
             self.assertLess(first.index('check-native-platform.sh'), first.index(call), stage)
             self.assertLess(first.index(call), first.index('apt-get'), stage)
+            self.assertLess(first.index(refresh), first.index('ubuntu-snapshot.sh --packages'), stage)
+        self.assertIn('ubuntu-snapshot.sh --packages build-dep curl=', self.runs('curl-builder')[0])
+        self.assertIn('ubuntu-snapshot.sh --packages install', self.runs('runtime')[0])
         for forbidden in ('APT::Snapshot', 'snapshot.ubuntu.com', 'apt.conf.d', 'CAInfo', 'ca-certificates.crt'):
             self.assertNotIn(forbidden, self.text)
 

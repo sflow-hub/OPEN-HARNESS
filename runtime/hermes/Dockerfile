@@ -65,8 +65,8 @@ RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/o
  && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh 20261003T180000Z /opt/open-harness-build/lock/ubuntu-os-packages.txt \
  && sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
  && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
- && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends build-dep curl=8.18.0-1ubuntu2.7 \
- && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install libnghttp3-dev=1.12.0-1 pkg-config \
+ && DEBIAN_FRONTEND=noninteractive sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages build-dep curl=8.18.0-1ubuntu2.7 \
+ && DEBIAN_FRONTEND=noninteractive sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install libnghttp3-dev=1.12.0-1 pkg-config \
  && apt-get check \
  && mkdir -p /opt/build-provenance /work /out \
  && cp /var/lib/apt/lists/*InRelease /etc/apt/sources.list.d/ubuntu.sources /opt/build-provenance/ \
@@ -98,7 +98,7 @@ RUN --mount=type=bind,from=build-inputs,source=/opt/open-harness-build,target=/o
  && sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --update \
  && DEBIAN_FRONTEND=noninteractive xargs --no-run-if-empty --delimiter='\n' \
       --arg-file=/opt/open-harness-build/lock/ubuntu-os-packages.txt \
-      apt-get install -y --no-install-recommends \
+      sh /opt/open-harness-build/helpers/ubuntu-snapshot.sh --packages install \
  && apt-get check \
  && rm -rf /var/lib/apt/lists/*
 # The three rebuilt runtime packages (not the dev, doc or debug ones), kept with their build provenance as in

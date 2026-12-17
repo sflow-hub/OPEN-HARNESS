@@ -2,6 +2,7 @@
 # Pin every later Ubuntu APT step of this stage to one fixed, signed Ubuntu snapshot. Run it after the platform
 # guard and before any other apt-get. Usage: ubuntu-snapshot.sh SNAPSHOT OS_PACKAGE_LIST
 # Later layers use ubuntu-snapshot.sh --update to refresh the configured signed indexes.
+# Use --packages install|build-dep PACKAGE... for the large snapshot downloads.
 #
 # The fixed snapshot is fetched over HTTPS, and the base image has no CA certificates. Bootstrap ca-certificates from
 # the signed live archive; older versions may have rotated out. This also installs or upgrades OpenSSL packages.
@@ -26,6 +27,31 @@ refresh_indexes() (
   LC_ALL=C apt-get -o Acquire::Retries=0 update
 )
 if [ "$#" -eq 1 ] && [ "$1" = '--update' ]; then refresh_indexes; exit 0; fi
+
+# APT keeps the archives it already verified. Resume a large download after a
+# snapshot outage only if every error came from fetching packages.
+if [ "${1:-}" = '--packages' ]; then
+  shift
+  case "${1:-}" in install|build-dep) ;; *) exit 2 ;; esac
+  errors=$(mktemp)
+  trap 'rm -f "$errors"' EXIT
+  fetch='^E: Failed to fetch https://snapshot[.]ubuntu[.]com/ubuntu/[0-9]{8}T[0-9]{6}Z/pool/[^[:space:]]+[.]deb[[:space:]]+(50[0234]|Connection failed)([[:space:]]|$)'
+  summary='^E: (Unable to fetch some archives,.*|Failed to process build dependencies)$'
+  set -- -y --no-install-recommends "$@"
+  for delay in 0 60 180; do
+    if [ "$delay" -ne 0 ]; then
+      echo "ubuntu-snapshot: retrying package downloads in ${delay}s after a fetch error" >&2
+      sleep "$delay"
+    fi
+    if LC_ALL=C apt-get "$@" 2>"$errors"; then cat "$errors" >&2; exit 0; else status=$?; fi
+    cat "$errors" >&2
+    [ "$status" -eq 100 ] && grep -Eq "$fetch" "$errors" || exit "$status"
+    if grep -Evq "$fetch|$summary|^[[:space:]]*$" "$errors"; then exit "$status"; fi
+    # APT already used its per-file retries during the first pass.
+    if [ "$delay" -eq 0 ]; then set -- -o Acquire::Retries=0 "$@"; fi
+  done
+  exit "$status"
+fi
 
 snapshot=${1:-}
 pins=${2:-}
