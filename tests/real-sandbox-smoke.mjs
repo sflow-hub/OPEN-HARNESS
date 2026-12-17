@@ -36,6 +36,25 @@ async function container(profile) {
   created.add(info.Id);
   assert.equal(info.Image, evidence.imageId, 'Every tested container must use the recorded runtime image.');
   evidence.containers.push({ id: info.Id, name, imageId: info.Image, user: info.Config.User, mounts: info.Mounts, hostConfig: info.HostConfig });
+  const agent = join(root, 'agents', profile.id);
+  const expected = [
+    ['/run/open-harness', join(agent, 'managed'), false],
+    ['/home/hermes/.hermes', join(agent, 'profile'), true],
+    ['/workspace/private', join(agent, 'private'), true],
+    ['/workspace/shared', join(root, 'shared'), true],
+    ['/workspace/uploads', join(agent, 'files/work'), true],
+    ['/workspace/harness-config', join(agent, 'files/configuration'), false],
+  ];
+  if (profile.computer.access === 'folders') {
+    for (const folder of profile.computer.folders) expected.push([`/workspace/folders/${folder.name}`, folder.path, folder.mode === 'write']);
+  }
+  assert.equal(info.Mounts.length, expected.length);
+  for (const [destination, source, writable] of expected) {
+    const mount = info.Mounts.find(item => item.Destination === destination);
+    assert.equal(mount?.Type, 'bind', destination);
+    assert.equal(mount.Source, source);
+    assert.equal(mount.RW, writable, destination);
+  }
   return name;
 }
 mkdirSync(join(root, 'shared'), { recursive: true });
@@ -45,17 +64,6 @@ try {
   const [first, second] = [await container(profiles[0]), await container(profiles[1])];
   await check('each agent has only its own profile and private mounts plus the common shared folder', async () => {
     for (const [index, name] of [first, second].entries()) {
-      const mounts = inspect(name).Mounts;
-      assert.equal(mounts.length, 4);
-      for (const [destination, source, writable] of [
-        ['/run/open-harness', `agents/${profiles[index].id}/managed`, false],
-        ['/home/hermes/.hermes', `agents/${profiles[index].id}/profile`, true],
-        ['/workspace/private', `agents/${profiles[index].id}/private`, true],
-        ['/workspace/shared', 'shared', true],
-      ]) {
-        const mount = mounts.find(item => item.Destination === destination);
-        assert.equal(mount?.Source, join(root, source)); assert.equal(mount?.RW, writable);
-      }
       python(name, `from pathlib import Path
 assert Path('/home/hermes/.hermes/.env').read_text() == 'MODEL_KEY="credential-${profiles[index].name}"\\n'
 Path('/workspace/private/owner.txt').write_text('${profiles[index].name}')
@@ -66,16 +74,10 @@ for path in ${JSON.stringify([sentinel, join(root, 'agents', profiles[1 - index]
     assert.equal(python(first, "from pathlib import Path; print(Path('/workspace/private/owner.txt').read_text())"), 'one');
     assert.equal(python(second, "from pathlib import Path; print(Path('/workspace/private/owner.txt').read_text())"), 'two');
   });
-  await check('folder grants refuse files, control sockets and agent-planted links', async () => {
+  await check('folder grants refuse ordinary files and protected agent data', async () => {
     const id = inspect(first).Id;
-    python(first, "import socket; s = socket.socket(socket.AF_UNIX); s.bind('/workspace/private/control.sock'); s.close()");
-    for (const path of [sentinel, join(root, 'agents', profiles[0].id, 'private/control.sock')]) {
-      await assert.rejects(ensureContainer(profiles[0].id, root, { ...profiles[0].computer, access: 'folders', folders: [{ id: 'invalid', path, mode: 'write' }] }), /not a directory/);
-      assert.equal(inspect(first).Id, id);
-    }
-    python(first, "import os; os.symlink('/', '/workspace/shared/host-link')");
-    for (const path of [join(root, 'shared/host-link'), join(root, 'shared/host-link/tmp')]) {
-      await assert.rejects(ensureContainer(profiles[0].id, root, { ...profiles[0].computer, access: 'folders', folders: [{ id: 'invalid', path, mode: 'write' }] }), /symbolic links/);
+    for (const [path, reason] of [[sentinel, /not a directory/], [join(root, 'agents', profiles[1].id, 'private'), /holds Open Harness data/]]) {
+      await assert.rejects(async () => ensureContainer(profiles[0].id, root, { ...profiles[0].computer, access: 'folders', folders: [{ id: 'invalid', path, mode: 'write' }] }), reason);
       assert.equal(inspect(first).Id, id);
     }
   });
@@ -142,10 +144,18 @@ Path('/workspace/folders/writable/file.txt').write_text('allowed')
     assert.equal(readFileSync(join(writable, 'file.txt'), 'utf8'), 'allowed');
     python(second, "from pathlib import Path; assert not Path('/workspace/folders/readonly/file.txt').exists(); assert not Path('/workspace/folders/writable/file.txt').exists()");
   });
+  await check('folder grants refuse control sockets and agent-planted links', async () => {
+    // Use the granted folder so the protected state directory check cannot mask these refusals.
+    python(selectedName, "import os, socket; s = socket.socket(socket.AF_UNIX); s.bind('/workspace/folders/writable/control.sock'); s.close(); os.symlink('/', '/workspace/folders/writable/host-link')");
+    for (const [entry, reason] of [['control.sock', /not a directory/], ['host-link', /symbolic links/], ['host-link/tmp', /symbolic links/]]) {
+      const path = join(writable, entry);
+      await assert.rejects(async () => ensureContainer(profiles[0].id, root, { ...profiles[0].computer, access: 'folders', folders: [{ id: 'invalid', path, mode: 'write' }] }), reason);
+      assert.equal(inspect(selectedName).Id, selectedId);
+    }
+  });
   await check('returning to Private workspace replaces the container and revokes selected-folder access', async () => {
     const privateName = await container(profiles[0]);
     assert.notEqual(inspect(privateName).Id, selectedId);
-    assert.equal(inspect(privateName).Mounts.length, 4);
     python(privateName, "from pathlib import Path; assert not Path('/workspace/folders/readonly/file.txt').exists(); assert not Path('/workspace/folders/writable/file.txt').exists(); assert Path('/workspace/private/owner.txt').read_text() == 'one'");
   });
   const stopped = await stopManagedContainers(root);

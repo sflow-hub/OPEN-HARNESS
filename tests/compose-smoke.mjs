@@ -618,6 +618,8 @@ for name in ['/workspace/private', '/workspace/shared']:
     { source: '/data/agents/compose-smoke/profile', destination: '/home/hermes/.hermes', type: 'bind', writable: true },
     { source: '/data/agents/compose-smoke/managed', destination: '/run/open-harness', type: 'bind', writable: false },
     { source: '/data/agents/compose-smoke/private', destination: '/workspace/private', type: 'bind', writable: true },
+    { source: '/data/agents/compose-smoke/files/work', destination: '/workspace/uploads', type: 'bind', writable: true },
+    { source: '/data/agents/compose-smoke/files/configuration', destination: '/workspace/harness-config', type: 'bind', writable: false },
     { source: '/data/shared', destination: '/workspace/shared', type: 'bind', writable: true },
     { source: '/host-folders/fixture-ro', destination: '/workspace/folders/fixture-ro', type: 'bind', writable: false },
     { source: '/host-folders/fixture-rw', destination: '/workspace/folders/fixture-rw', type: 'bind', writable: true },
