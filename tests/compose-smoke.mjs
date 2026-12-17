@@ -435,6 +435,7 @@ console.log(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), write
   assert.deepEqual((await api(`/v1/runs/${first.id}/events?after=0`)).events, firstSnapshot.events);
   assert.equal(await nestedRunning(), false);
   console.log('Asking real Hermes to edit a private dashboard copy, then reviewing, applying and undoing it.');
+  const mountedFolders = snapshot => snapshot.events.find(event => event.type === 'profile.applied').payload.computer.folders.map(folder => `${folder.scope || 'workspace'}:${folder.name}:${folder.mode}`);
   const { profile: editor } = await api(`/v1/agents/${editorId}/profile`);
   const editTools = ['read_file', 'patch'];
   const editorSaved = await api(`/v1/agents/${editorId}/profile`, 'PUT', { ...editor, model: saved.profile.model,
@@ -446,6 +447,7 @@ console.log(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), write
     request: `COMPOSE_LOCAL_DASHBOARD: Change the Assistant heading from “What would you like done?” to “${marker}”. Keep the rest of my dashboard as it is.` });
   assert.equal(improvement.id, requestId);
   const editRun = await waitRun({ id: improvement.runId });
+  assert.deepEqual(mountedFolders(editRun), [], 'A private dashboard edit must exclude the editor’s saved host folders.');
   for (const name of editTools) assert.ok(editRun.events.some(event => event.type === 'tool.complete' && event.payload.name === name), name);
   const deadline = Date.now() + timing.runMs;
   let reviewed;
@@ -512,12 +514,12 @@ console.log(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), write
   const { profile: afterApproval } = await api(`/v1/agents/${agentId}/profile`);
   saved = await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...approvalProfile, revision: afterApproval.revision });
   console.log('Checking workspace and project folder access through real Compose mounts.');
-  const mountedFolders = snapshot => snapshot.events.find(event => event.type === 'profile.applied').payload.computer.folders.map(folder => `${folder.scope || 'workspace'}:${folder.name}:${folder.mode}`);
-  // Folders saved on the agent above were moved into the workspace Folders list with the same access.
+  // Both agents' saved grants belong to the workspace list, even when a private run excludes them.
   assert.deepEqual(saved.profile.computer.folders, []);
+  assert.deepEqual(editorSaved.profile.computer.folders, []);
   const listed = await api('/v1/folders');
   assert.deepEqual(listed.folders.map(({ name, path, mode, agents, machineId }) => ({ name, path, mode, agents, machineId })), [
-    { name: 'fixture-ro', path: '/host-folders/fixture-ro', mode: 'read', agents: { [agentId]: 'read' }, machineId: 'local' },
+    { name: 'fixture-ro', path: '/host-folders/fixture-ro', mode: 'read', agents: { [agentId]: 'read', [editorId]: 'read' }, machineId: 'local' },
     { name: 'fixture-rw', path: '/host-folders/fixture-rw', mode: 'write', agents: { [agentId]: 'write' }, machineId: 'local' },
   ]);
   for (const folder of [{ name: 'widened', path: '/host-folders/fixture-ro', mode: 'write' }, { name: 'unexported', path: '/data', mode: 'read' }, { name: 'descendant', path: '/host-folders/fixture-rw/nested', mode: 'read' }]) {
