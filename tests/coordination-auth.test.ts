@@ -72,6 +72,7 @@ test('coordination authority requires a live run on its computer and cannot surv
   const runner = await pair(); await transfer(runner.id, runner);
   const original = await remoteRun(runner);
   assert.equal((await raw('/internal/task', { action: 'list' }, original.headers)).status, 200);
+  assert.equal((await raw('/internal/computer', { action: 'capture' }, original.headers)).status, 403, 'The active run authenticates but has no computer grant.');
   const withoutRun = { Authorization: original.headers.Authorization, 'X-Open-Harness-Agent': agentId };
   assert.equal((await raw('/internal/task', { action: 'list' }, withoutRun)).status, 401);
   assert.equal((await raw('/internal/task', { action: 'list' }, { ...original.headers, 'X-Open-Harness-Run': 'another-run' })).status, 401);
@@ -79,6 +80,7 @@ test('coordination authority requires a live run on its computer and cannot surv
   await request(`/v1/runner/commands/${original.command.id}/complete`, { result: { final_response: 'Finished' } }, runner.headers);
   await waitRun(original.run.id, 'completed');
   assert.equal((await raw('/internal/task', { action: 'list' }, original.headers)).status, 401);
+  assert.equal((await raw('/internal/computer', { action: 'capture' }, original.headers)).status, 401, 'The same credential no longer authenticates after completion.');
   await transfer('local', runner);
   await request(`/v1/machines/${runner.id}/revoke`, {});
   assert.equal((await raw('/v1/runner/heartbeat', {}, runner.headers)).status, 401);

@@ -2,7 +2,6 @@
 // The local provider scripts tool calls; this establishes integration, not model reasoning.
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
-import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +12,7 @@ import { WebSocket } from 'ws';
 import { containerStateKey, runningAgentContainer } from '../runtime/hermes.ts';
 import { HERMES_IMAGE as image, RUNTIME_CONTRACT, RUNTIME_LABEL } from '../runtime/readiness.ts';
 import { runningDesktopContainer } from '../runtime/computer-runtime.ts';
+import { coordinationToken } from '../runtime/coordination-auth.ts';
 
 assert.equal(process.env.OPEN_HARNESS_REAL_MANAGED_COMPUTER, '1', 'Set OPEN_HARNESS_REAL_MANAGED_COMPUTER=1 on an isolated Linux Docker host.');
 assert.equal(process.platform, 'linux'); assert.notEqual(process.env.OPEN_HARNESS_MOCK, '1');
@@ -85,6 +85,7 @@ try {
   await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...profile, model: { inherit: false, provider: 'local', model: 'gpt-4o', credentialRef: '', baseUrl: `http://127.0.0.1:${providerPort}/v1` }, allowedTools: ['computer_use'], computer: { ...profile.computer, desktop: 'virtual', machineId } });
   if (paired) await wait(async () => { const value = await api(`/v1/agents/${agentId}/profile`); assert.notEqual(value.transfer?.state, 'failed', value.transfer?.detail); return value.profile.computer.machineId === machineId && value.transfer?.state === 'completed'; }, 'profile admitted to paired runner');
   const run = await api('/v1/runs', 'POST', { agentId, prompt: 'MANAGED_COMPUTER_MCP: Execute only the scripted computer actions against this isolated local fixture.', conversationId: 'computer-mcp-acceptance' }), answered = new Set();
+  const agentToken = coordinationToken(token, agentId, machineId);
   snapshot = await wait(async () => {
     if (providerFailure) throw providerFailure;
     const value = await api(`/v1/runs/${run.id}/events?after=0`);
@@ -94,6 +95,7 @@ try {
       // The scripted local endpoint has no models.dev entry. Declare its tested
       // image capability through Hermes's supported metadata override.
       const configPath = join(executionState, 'agents', agentId, 'profile/config.yaml'), config = JSON.parse(readFileSync(configPath, 'utf8'));
+      assert.ok(config.mcp_servers.open_harness.env.OPEN_HARNESS_AGENT_TOKEN === agentToken, 'The active computer must use the credential tested after completion.');
       writeFileSync(configPath, JSON.stringify({ ...config, model: { ...config.model, supports_vision: true } }));
       const decision = decisions.length === 0 ? 'deny' : 'approve'; answered.add(approval.approvalId); decisions.push(decision);
       await api(`/v1/runs/${run.id}/approval`, 'POST', { approvalId: approval.approvalId, decision });
@@ -108,7 +110,8 @@ try {
   assert.ok(providerImage, 'The real Hermes model request must carry MCP capture as image content.');
   const png = Buffer.from(providerImage.split(',')[1], 'base64'); assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a'); assert.ok(png.length > 1000 && png.length <= 6000000); writeFileSync(join(root, 'managed-capture.png'), png);
   assert.ok(turns.some(item => item.toolMessages.some(message => message.id === 'computer-deny' && /did not approve|denied/i.test(message.text))));
-  const stale = await fetch(endpoint + '/internal/computer', { method: 'POST', headers: { Authorization: `Bearer ${createHmac('sha256', token).update(`agent:${agentId}`).digest('hex')}`, 'Content-Type': 'application/json', 'x-open-harness-agent': agentId, 'x-open-harness-run': run.id }, body: JSON.stringify({ action: 'capture' }) }); assert.equal(stale.status, 403, 'A completed run must lose its computer lease.');
+  const stale = await fetch(endpoint + '/internal/computer', { method: 'POST', headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json', 'x-open-harness-agent': agentId, 'x-open-harness-run': run.id }, body: JSON.stringify({ action: 'capture' }) });
+  assert.equal(stale.status, 401, 'A completed run must no longer authenticate for computer access.');
   database = new DatabaseSync(join(state, 'state.db')); const reviews = database.prepare('SELECT tool,state FROM unclassified_actions WHERE run_id=? ORDER BY created_at').all(run.id); assert.equal(reviews.length, 2); assert.ok(reviews.every(item => item.tool === toolName)); assert.equal(reviews.filter(item => item.state === 'tool_confirmed').length, 1);
   const current = (await api(`/v1/agents/${agentId}/profile`)).profile;
   await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...current, allowedTools: ['computer_use', 'read_file'] });
