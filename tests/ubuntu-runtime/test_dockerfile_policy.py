@@ -49,10 +49,12 @@ class DockerfilePolicy(unittest.TestCase):
         froms = [a for _, k, a in self.steps if k == 'FROM']
         pinned = {}
         for line in froms:
-            match = re.fullmatch(r'docker\.io/library/(\w+)(?::[\w.-]+)?@(sha256:[0-9a-f]{64}) AS oh-(\w+)-(arm64|amd64)', line)
+            match = re.fullmatch(r'--platform=linux/(arm64|amd64) docker\.io/library/(\w+)(?::[\w.-]+)?@'
+                                 r'(sha256:[0-9a-f]{64}) AS oh-\2-\1', line)
             if match:
-                pinned[(match.group(3), match.group(4))] = match.group(2)
-                self.assertEqual(match.group(1), match.group(3))
+                arch, image, digest = match.groups()
+                self.assertNotIn((image, arch), pinned)
+                pinned[(image, arch)] = digest
             else:
                 self.assertRegex(line, r'^(oh-(ubuntu|python|node)-\$\{TARGETARCH\}|oh-ubuntu|oh-ubuntu-index|oh-python|runtime) AS [\w-]+$')
         expected = {(image, arch): digest for image, data in self.lock['images'].items()

@@ -10,12 +10,12 @@ ARG TARGETARCH
 ARG OPEN_HARNESS_BUILD_MODE=native
 
 # Per-architecture manifests of the verified multi-architecture indexes.
-FROM docker.io/library/ubuntu@sha256:e03767b4dc7cb87fc57b1f119d40d9a997ecc5570dc6e22d57d6b7e333bbe78c AS oh-ubuntu-arm64
-FROM docker.io/library/ubuntu@sha256:61ebaa5cc23ca45450db85eac015435199ec569e28ec222ea13f2aed2110b8a6 AS oh-ubuntu-amd64
-FROM docker.io/library/python:3.12.14-slim-trixie@sha256:950206c37262dd86c55659797f6ee418fee30535072f65a82ed470d985f5cda5 AS oh-python-arm64
-FROM docker.io/library/python:3.12.14-slim-trixie@sha256:44ff437bba879d4941b710a369a8f19266aea34b29002807f0c487fabc9eec9b AS oh-python-amd64
-FROM docker.io/library/node:24.21.0-trixie-slim@sha256:7da5980a342ed134ad56bb16c918f94548cd15cf3b961aa231c286598accb536 AS oh-node-arm64
-FROM docker.io/library/node:24.21.0-trixie-slim@sha256:b64fccfbcd1ae10d11b969a868b50e1c2530a7054813d5cdea04ac3bce551697 AS oh-node-amd64
+FROM --platform=linux/arm64 docker.io/library/ubuntu@sha256:e03767b4dc7cb87fc57b1f119d40d9a997ecc5570dc6e22d57d6b7e333bbe78c AS oh-ubuntu-arm64
+FROM --platform=linux/amd64 docker.io/library/ubuntu@sha256:61ebaa5cc23ca45450db85eac015435199ec569e28ec222ea13f2aed2110b8a6 AS oh-ubuntu-amd64
+FROM --platform=linux/arm64 docker.io/library/python:3.12.14-slim-trixie@sha256:950206c37262dd86c55659797f6ee418fee30535072f65a82ed470d985f5cda5 AS oh-python-arm64
+FROM --platform=linux/amd64 docker.io/library/python:3.12.14-slim-trixie@sha256:44ff437bba879d4941b710a369a8f19266aea34b29002807f0c487fabc9eec9b AS oh-python-amd64
+FROM --platform=linux/arm64 docker.io/library/node:24.21.0-trixie-slim@sha256:7da5980a342ed134ad56bb16c918f94548cd15cf3b961aa231c286598accb536 AS oh-node-arm64
+FROM --platform=linux/amd64 docker.io/library/node:24.21.0-trixie-slim@sha256:b64fccfbcd1ae10d11b969a868b50e1c2530a7054813d5cdea04ac3bce551697 AS oh-node-amd64
 FROM oh-ubuntu-${TARGETARCH} AS oh-ubuntu
 FROM oh-python-${TARGETARCH} AS oh-python
 FROM oh-node-${TARGETARCH} AS oh-node
