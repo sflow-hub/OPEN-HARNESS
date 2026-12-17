@@ -1456,6 +1456,8 @@
     }
     flushDraft();
     stopPoll();
+    // A suspended read may never finish. Keep the pairing and in-flight sends intact.
+    if (connected && !booting && !connecting) resetReads();
   });
 
   boot().catch(() => {

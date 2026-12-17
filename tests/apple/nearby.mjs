@@ -15,6 +15,8 @@ async function nearby(browser, device) {
   let releaseCreate, releaseEvents, streaming=false;
   const delayCreate = new Promise(resolve=>{releaseCreate=resolve;});
   const delayEvents = new Promise(resolve=>{releaseEvents=resolve;});
+  let holdNextSession=false, resumeOldSession;
+  const oldSession = new Promise(resolve=>{resumeOldSession=resolve;});
   let state="new", draft={}, handoff="first", opened=0, calls=0;
   let useRelay=false, cellularTest=false, eventsUnavailable=false;
   const creates=[], receipts=[];
@@ -26,7 +28,15 @@ async function nearby(browser, device) {
   }
   await page.exposeFunction("nativeReply", async msg => {
     switch(msg.action) {
-      case "session": calls++;return session();
+      case "session": {
+        calls++;
+        if (holdNextSession) {
+          holdNextSession=false;
+          await oldSession;
+          throw Error("Load failed");
+        }
+        return session();
+      }
       case "relay": useRelay=msg.enabled;return {useRelay};
       case "cellularTest": assert.ok(useRelay); cellularTest=msg.enabled; return {cellularTest};
       case "nearby": state="pending";return session();
@@ -63,6 +73,10 @@ async function nearby(browser, device) {
     messageHandlers:{harness:{postMessage:msg=>window.nativeReply(msg)}}}}));
   const button = name => page.getByRole("button",{name,exact:true});
   const input = page.locator("textarea");
+  const visibility = value => page.evaluate(state => {
+    Object.defineProperty(document,"visibilityState",{value:state,configurable:true});
+    document.dispatchEvent(new Event("visibilitychange"));
+  },value);
   const nextPoll = async () => {
     const start=calls;
     for(let i=0;i<60 && calls<=start;i++) await page.waitForTimeout(100);
@@ -96,8 +110,20 @@ async function nearby(browser, device) {
     await button("Use encrypted relay").click();
     await button("Test cellular").click();
     await page.getByText(/Cellular verified/).waitFor();
+  } else {
+    await visibility("hidden");
+    if (device==="iPhone 13 landscape") {
+      await visibility("visible");
+      assert.ok(await button("Sending…").isDisabled(),"Resuming must not allow a second send before confirmation");
+    }
   }
   releaseCreate();
+  if (device==="iPhone SE") {
+    for(let i=0;i<60 && !receipts.length;i++) await page.waitForTimeout(100);
+    assert.deepEqual(receipts,["receipt-3"],"The backgrounded app must accept a delayed confirmation");
+    assert.deepEqual(draft,{});
+    await visibility("visible");
+  }
   if (browseWhileSending) {
     await nextPoll();
     await page.getByText(/Chats only/).waitFor();
@@ -155,6 +181,20 @@ async function nearby(browser, device) {
   assert.equal(await progress.count(),0);
   assert.equal(await page.getByText("Three",{exact:true}).count(),1);
   assert.equal(await page.locator(".hr-me").count(),3,"The server response replaces the pending reply once");
+  holdNextSession=true;
+  await nextPoll();
+  await input.fill("Kept while locked");
+  await visibility("hidden");
+  const atLock=calls;
+  await page.waitForTimeout(350);
+  assert.deepEqual(draft,{key:"reply-third",text:"Kept while locked"});
+  await visibility("visible");
+  await page.waitForTimeout(500);
+  assert.ok(calls>atLock,"Foreground must refresh without waiting for a suspended request");
+  resumeOldSession();
+  await page.waitForTimeout(200);
+  assert.ok(await button("Connection, online").isVisible(),"A stale background error cannot undo recovery");
+  assert.equal(await input.inputValue(),"Kept while locked");
   assert.equal(creates.length,1);
   assert.deepEqual(receipts,["receipt-3"]);
   await input.fill("Unsent phone reply");

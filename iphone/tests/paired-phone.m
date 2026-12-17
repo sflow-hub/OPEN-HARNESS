@@ -250,6 +250,26 @@ int main(void) {
         check([status[@"nearby"] boolValue] && status[@"approvals"]==(__bridge id)kCFBooleanFalse, @"chat-only boolean survives WebKit bridge");
         check(!saved()[@"comparison"] && !status[@"seed"],@"number removed and key protected");
         NSDictionary *draft=@{@"key":@"new-assistant",@"text":@"Private text"};
+        NSDictionary *finalDraft=@{@"key":@"new-assistant",@"text":@"Last keystroke"};
+        call(p,@{@"action":@"draft",@"value":draft},nil);
+        keyLocked=YES;
+        call(p,@{@"action":@"draft",@"value":finalDraft},nil);
+        check([saved()[@"draft"] isEqual:draft],@"locked storage keeps the last durable draft");
+        keyLocked=NO;
+        session(p);
+        check([saved()[@"draft"] isEqual:finalDraft],@"resuming saves the last keystroke after unlock");
+        id result=call(p,@{@"action":@"create",@"agentId":@"assistant",@"prompt":finalDraft[@"text"]},nil);
+        keyLocked=YES;
+        call(p,@{@"action":@"draft",@"value":@{}},nil);
+        call(p,@{@"action":@"received",@"requestId":result[@"deliveryReceipt"]},nil);
+        check([saved()[@"receipts"] count]==1 && [saved()[@"draft"] isEqual:finalDraft],@"locked acknowledgement retains the durable retry ID");
+        NSUInteger beforeUnlock=requests.count;
+        keyLocked=NO;
+        session(p);
+        check(!saved()[@"draft"] && ![saved()[@"receipts"] count] && requests.count==beforeUnlock+1,
+              @"unlock clears the confirmed draft and receipt locally without another send");
+        p=[PairedPhone new];
+        check(![session(p)[@"draft"] count],@"a delivered message stays cleared after cold reopen");
         NSUInteger before=requests.count;
         call(p,@{@"action":@"draft",@"value":draft},nil);
         check(requests.count==before,@"draft never sent to Mac");

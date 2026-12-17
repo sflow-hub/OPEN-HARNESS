@@ -43,6 +43,7 @@ static BOOL validOrigin(id raw) {
 @property(nonatomic, strong) dispatch_queue_t queue;
 @property(nonatomic) OHPhone *handle; // Accessed only on queue.
 @property(nonatomic, copy) NSDictionary *saved;
+@property(nonatomic) BOOL localSavePending;
 @property(nonatomic) NSUInteger epoch;
 @property(nonatomic) OSStatus loadError;
 @property(nonatomic,strong) NearbyBrowser *rediscovery;
@@ -88,6 +89,9 @@ static BOOL validOrigin(id raw) {
     return self.saved != nil || self.loadError != errSecSuccess;
 }
 - (BOOL)save:(NSDictionary *)item {
+    return [self save:item deferWhenLocked:NO];
+}
+- (BOOL)save:(NSDictionary *)item deferWhenLocked:(BOOL)defer {
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:item
                                                               format:NSPropertyListBinaryFormat_v1_0
                                                              options:0
@@ -105,8 +109,11 @@ static BOOL validOrigin(id raw) {
         [record addEntriesFromDictionary:attrs];
         code = SecItemAdd((__bridge CFDictionaryRef)record, NULL);
     }
-    if (code != errSecSuccess)
+    // Only draft edits and local acknowledgements can wait for unlock. A new
+    // outbound request must have a durable ID before it leaves the phone.
+    if (code != errSecSuccess && !(defer && code == errSecInteractionNotAllowed))
         return NO;
+    self.localSavePending = code != errSecSuccess;
     self.saved = [item copy];
     self.loadError = errSecSuccess;
     return YES;
@@ -120,6 +127,7 @@ static BOOL validOrigin(id raw) {
     self.epoch++;
     self.cellularUntil=0;
     self.saved = nil;
+    self.localSavePending = NO;
     self.authenticated=NO;
     [self.rediscovery cancel];
     self.rediscovery=nil;
@@ -228,6 +236,7 @@ static BOOL validOrigin(id raw) {
     [self session:reply];
 }
 - (void)session:(OHReply)reply {
+    if (self.localSavePending) [self save:self.saved];
     if (self.loadError != errSecSuccess)
         [self loadIdentity];
     if (!self.saved) {
@@ -334,7 +343,7 @@ static BOOL validOrigin(id raw) {
         if(![draft isKindOfClass:NSDictionary.class]||[NSJSONSerialization dataWithJSONObject:draft options:0 error:nil].length>64000){reply(nil,@"Draft too long.");return;}
         NSMutableDictionary *record=[self.saved mutableCopy];
         if(draft.count)record[@"draft"]=draft;else [record removeObjectForKey:@"draft"];
-        if(![self save:record]){reply(nil,@"Unlock your iPhone to save this draft.");return;}
+        if(![self save:record deferWhenLocked:YES]){reply(nil,@"Unlock your iPhone to save this draft.");return;}
         reply(@{},nil);return;
     }
     if([action isEqual:@"cellularTest"] && [self.saved[@"useRelay"] boolValue] && self.saved[@"relay"]){
@@ -377,7 +386,7 @@ static BOOL validOrigin(id raw) {
             [receipts removeObjectsForKeys:keys];
             NSMutableDictionary *updated = [self.saved mutableCopy];
             updated[@"receipts"] = receipts;
-            if (![self save:updated]) {
+            if (![self save:updated deferWhenLocked:YES]) {
                 reply(nil, @"Unlock the phone to acknowledge delivery.");
                 return;
             }

@@ -11,7 +11,7 @@ CLANG_ENABLE_MODULES = YES
 OTHER_LDFLAGS = $(inherited) -lopen_harness_ios -lresolv -framework CoreFoundation -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -framework QuartzCore -framework CoreMedia -framework Foundation -framework UIKit -framework WebKit -framework CoreGraphics
 
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
-CURRENT_PROJECT_VERSION = 17
+CURRENT_PROJECT_VERSION = 18
 OH_LINK_TARGET = aarch64-apple-ios
 OH_LINK_TARGET[sdk=iphonesimulator*] = aarch64-apple-ios-sim
 LIBRARY_SEARCH_PATHS = $(inherited) "$(SRCROOT)/../target/$(OH_LINK_TARGET)/release"

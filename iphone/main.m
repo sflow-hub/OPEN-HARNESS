@@ -181,6 +181,9 @@
     return YES;
 }
 - (void)applicationDidEnterBackground:(UIApplication *)application {
+    // Close the old connection on the serial queue after any pending send.
+    HarnessViewController *controller = (HarnessViewController *)self.window.rootViewController;
+    [controller.phone resetTransport];
     if (self.privacyCover) return;
     self.privacyCover = [[UIView alloc] initWithFrame:self.window.bounds];
     self.privacyCover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
