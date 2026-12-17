@@ -670,7 +670,7 @@
       <section class="hr-section"><h2>Runs</h2>${runsBody}</section>`;
   }
 
-  function runView() {
+  function runView(transcriptOnly = false) {
     const run = runById(view.runId);
     if (!run) {
       return `${back(tabs[view.origin] || "Workspace")}${syncBanners()}${banner("Run unavailable.", "hr-error")}`;
@@ -701,7 +701,7 @@
     const progress = pendingReply
       ? `<div class="hr-progress" role="status"><span class="hr-dot" aria-hidden="true"></span>${run.state === "queued" ? "Waiting to start…" : "Working on your reply…"}</div>`
       : "";
-    return `${back(where)}${modern ? "" : syncBanners()}
+    const conversation = `${back(where)}${modern ? "" : syncBanners()}
       <div class="hr-between"><h1>Conversation</h1>${statusBadge(run.state)}</div>
       <div class="hr-meta">${escape(agent?.name || "Agent")}${!modern && run.machine_id ? ` · ${escape(run.machine_id)}` : ""}</div>
       ${awaiting.has(run.id) ? banner("Waiting for the worker to confirm.") : ""}
@@ -709,7 +709,9 @@
       ${!canApproveOnPhone && run.state==="waiting_approval" ? banner("Review this request on the Mac.") : ""}
       ${canApprove ? `<div class="hr-actions">${makeButton("open-approval", `Review request ${icon("chev")}`, "hr-btn", mutationsDisabled())}</div>` : ""}
       <section class="hr-section">${thread}${progress}</section>
-      ${modern ? syncBanners() : ""}
+      ${modern ? syncBanners() : ""}`;
+    if (transcriptOnly) return conversation;
+    return `<div data-conversation>${conversation}</div>
       ${
         canSteer
           ? `<form class="hr-form" data-form="reply" novalidate>
@@ -860,10 +862,10 @@
         btn.removeAttribute("aria-current");
       }
     });
-    const body = renderers[view.screen]?.() || connectView();
     const focused = !force ? captureFieldFocus() : null;
     if (focused?.draft) drafts[focused.draft] = focused.value;
     if (!focused) {
+      const body = renderers[view.screen]?.() || connectView();
       // Replacing identical controls during a tap cancels that tap in WKWebView.
       if (!force && body === lastMarkup && main.dataset.view === view.screen) return;
       lastMarkup = body;
@@ -885,10 +887,21 @@
         if (offset > 0) main.scrollTop += offset;
       }
     } else {
-      // Keep the original field (and keyboard) while the connection changes.
-      const messages = main.querySelector("[data-messages]");
-      if (messages && Boolean(messages.querySelector(".hr-retry")) !== Boolean(pollError)) {
-        messages.outerHTML = syncBanners();
+      // Keep the keyboard, selection and reply form in place while a Mac turn arrives.
+      const conversation = view.screen === "run" && main.querySelector("[data-conversation]");
+      if (conversation) {
+        const content = runView(true);
+        if (content !== lastMarkup) {
+          const following = document.activeElement.getBoundingClientRect().bottom <= main.getBoundingClientRect().bottom + 1;
+          conversation.innerHTML = content;
+          lastMarkup = content;
+          if (following) revealReply();
+        }
+      } else {
+        const messages = main.querySelector("[data-messages]");
+        if (messages && Boolean(messages.querySelector(".hr-retry")) !== Boolean(pollError)) {
+          messages.outerHTML = syncBanners();
+        }
       }
       const submit = main.querySelector('[data-act="send"]');
       if (submit) {

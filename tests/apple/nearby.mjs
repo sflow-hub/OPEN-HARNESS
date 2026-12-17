@@ -133,6 +133,25 @@ async function nearby(browser, device) {
   await page.reload();
   await page.getByText("Four",{exact:true}).waitFor();
   assert.equal(await input.inputValue(),"Unsent phone reply");
+  // A Mac turn can arrive while the phone keyboard is still open.
+  await input.focus();
+  await input.evaluate(el=>el.setSelectionRange(3,7));
+  turns.push({...second,id:"fifth",prompt:"Mac update while typing",result:"",state:"running"});
+  await page.locator('[data-draft="reply-fifth"]').waitFor();
+  await inChat(progress.filter({hasText:"Working on your reply…"}));
+  assert.ok(await button("Send reply").isDisabled());
+  assert.ok(await input.evaluate(el=>el===document.activeElement));
+  Object.assign(turns[4],{state:"completed",result:"Five"});
+  await inChat(page.getByText("Five",{exact:true}));
+  assert.equal(await page.getByText("Mac update while typing",{exact:true}).count(),1);
+  assert.ok(await button("Send reply").isEnabled());
+  assert.equal(await input.inputValue(),"Unsent phone reply");
+  assert.deepEqual(await input.evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd]),[true,3,7]);
+  assert.deepEqual(draft,{key:"reply-fifth",text:"Unsent phone reply"});
+  await input.evaluate(el=>{el.closest("main").scrollTop=120;});
+  turns.push({...second,id:"sixth",prompt:"Another Mac update",result:"Six"});
+  await page.getByText("Six",{exact:true}).waitFor();
+  assert.equal(await page.locator("main").evaluate(el=>el.scrollTop),120,"Keep the reader's place in history");
   await input.fill("");
   await button("Approvals").click();
   await page.getByText(/Review requests on your Mac/).waitFor();
@@ -177,7 +196,7 @@ async function nearby(browser, device) {
   assert.equal(await input.count(),0);
   assert.equal(await page.getByText("A test chat").count(),0);
   assert.deepEqual(errors,[]);
-  console.log(device, "passed long chat history, visible sending and reply progress, streaming, relay opt-in, verified cellular, outage, manual and automatic return, nearby comparison, cancellation, handoff, chat grouping, restricted access, draft restore, offline recovery and revocation.");
+  console.log(device, "passed long chat history, Mac updates while typing, visible sending and reply progress, streaming, relay opt-in, cellular routing with a simulated connection, outage, manual and automatic return, nearby comparison, cancellation, handoff, chat grouping, restricted access, draft restore, offline recovery and revocation.");
   await page.close();
 }
 (async()=>{

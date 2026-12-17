@@ -5687,3 +5687,11 @@ The candidate is based on GitHub main at `09675e5`. The fresh-workspace regressi
 A live Tailscale CLI check on the test Mac reported that Serve was disabled and provided a per-Mac permission link. Successful tailnet HTTPS and cellular handoff with this new pairing build, production Apple signing, TestFlight distribution and an unaided next-day run on a fresh account remain release acceptance checks.
 
 A clean checkout produced the Apple Silicon local disk image and a personal-signing IPA. The mounted app passed signature verification and its bundled coordinator rendered the first-run and phone setup pages against a new workspace in live mode. The live Tailscale permission error rendered the expected per-Mac recovery link. Two fresh offline containers using the pinned Codex image resumed the same native thread. The worker protocol regression exercises recovery from a missing rollout before any turn is submitted; the iPhone suite exercises a locked Keychain and cold reopen.
+
+## Live Mac and iPhone conversations — December 17, 2026
+
+Mac build 16 and a paired iPhone 13 completed seven turns in two conversations using a connected ChatGPT plan. The Mac started one chat and the phone started the other. Three of the four phone submissions used the encrypted cellular relay. The coordinator recorded one completion per turn and one receipt per phone submission. Both conversations retained their own context.
+
+On iPhone build 14, a Mac reply arrived while the phone editor had focus. Send became available again, but the visible conversation stayed out of date until the keyboard closed. On build 15, the same test through iPhone Mirroring showed the Mac update and the answer above the active editor. Send stayed disabled while the turn ran. The draft remained intact and its follow-up used the revised answer.
+
+The two-minute cellular test required a cellular interface for the relay and excluded Wi-Fi on that connection. Both tests returned automatically to the direct encrypted route. Reopening the conversation after the switch showed the same history. The phone stayed near the Mac for Mirroring. This check did not exercise travel between cell towers or Tailscale.
