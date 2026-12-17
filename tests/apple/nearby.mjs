@@ -70,7 +70,10 @@ async function nearby(browser, device) {
     }
   });
   await page.addInitScript(() => Object.defineProperty(window,"webkit",{value:{
-    messageHandlers:{harness:{postMessage:msg=>window.nativeReply(msg)}}}}));
+    messageHandlers:{harness:{postMessage:msg=>{
+      if (msg.action==="draft") window.lastDraft=msg.value;
+      return window.nativeReply(msg);
+    }}}}}));
   const button = name => page.getByRole("button",{name,exact:true});
   const input = page.locator("textarea");
   const visibility = value => page.evaluate(state => {
@@ -93,8 +96,12 @@ async function nearby(browser, device) {
   await input.waitFor();
   assert.equal(opened,1);
   assert.equal(await page.locator(".hr-me").count(),2);
-  await input.fill("Draft only");
-  await nextPoll();
+  const saved = await input.evaluate(field => {
+    field.value="Draft only";
+    field.dispatchEvent(new Event("input",{bubbles:true}));
+    return window.lastDraft;
+  });
+  assert.deepEqual(saved,{key:"reply-second",text:"Draft only"},"A lock can suspend WebKit before any timer runs");
   assert.deepEqual(draft, {key:"reply-second",text:"Draft only"});
   await page.reload();
   await input.waitFor();

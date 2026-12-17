@@ -18,6 +18,42 @@ static NSDictionary *keyQuery(void) {
         (__bridge id)kSecAttrSynchronizable : @NO
     };
 }
+// A locked phone can create a new Class B file. Only the matching unlocked
+// Keychain record can open it, even if an old file survives a crash or re-pair.
+static NSURL *pendingDraftURL(void) {
+    NSURL *base = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                      inDomains:NSUserDomainMask].firstObject;
+    return [[base URLByAppendingPathComponent:@"OpenHarnessDraft" isDirectory:YES] URLByAppendingPathComponent:@"pending"];
+}
+static NSData *newDraftKey(void) {
+    NSDictionary *attributes = @{(__bridge id)kSecAttrKeyType:(__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+                                 (__bridge id)kSecAttrKeySizeInBits:@256};
+    SecKeyRef key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)attributes, NULL);
+    if (!key) return nil;
+    NSData *data = CFBridgingRelease(SecKeyCopyExternalRepresentation(key, NULL));
+    CFRelease(key);
+    return data;
+}
+static NSData *draftData(NSData *key, NSData *input, BOOL encrypt) {
+    if (![key isKindOfClass:NSData.class] || !input.length) return nil;
+    NSDictionary *attributes = @{(__bridge id)kSecAttrKeyType:(__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+                                 (__bridge id)kSecAttrKeyClass:(__bridge id)kSecAttrKeyClassPrivate};
+    SecKeyRef privateKey = SecKeyCreateWithData((__bridge CFDataRef)key, (__bridge CFDictionaryRef)attributes, NULL);
+    if (!privateKey) return nil;
+    SecKeyAlgorithm algorithm = kSecKeyAlgorithmECIESEncryptionStandardVariableIVX963SHA256AESGCM;
+    CFDataRef result = NULL;
+    if (encrypt) {
+        SecKeyRef publicKey = SecKeyCopyPublicKey(privateKey);
+        if (publicKey) {
+            result = SecKeyCreateEncryptedData(publicKey, algorithm, (__bridge CFDataRef)input, NULL);
+            CFRelease(publicKey);
+        }
+    } else {
+        result = SecKeyCreateDecryptedData(privateKey, algorithm, (__bridge CFDataRef)input, NULL);
+    }
+    CFRelease(privateKey);
+    return CFBridgingRelease(result);
+}
 static NSString *takeString(char *p) {
     if (!p)
         return nil;
@@ -80,10 +116,53 @@ static BOOL validOrigin(id raw) {
             ([item[@"desktop"] isKindOfClass:NSString.class] && [item[@"desktop"] hasPrefix:@"nearby|"] &&
             [item[@"desktop"] componentsSeparatedByString:@"|"].count==3 && hexID([item[@"desktop"] componentsSeparatedByString:@"|"][1]))) &&
             [item[@"seed"] isKindOfClass:NSData.class] && [item[@"seed"] length] == 32)
+        {
             self.saved = item;
-        else
+            if (!item[@"draftKey"]) [self save:item]; // Upgrade the existing pairing while unlocked.
+            else [self recoverDraft];
+        } else
             self.loadError = errSecDecode;
     }
+}
+- (BOOL)writePendingDraft {
+    // An acknowledgement can only remove existing receipts. No pairing secret,
+    // outbound request or new retry ID belongs in the recovery file.
+    NSDictionary *pending = @{@"draft":self.saved[@"draft"] ?: @{},
+                              @"remaining":[self.saved[@"receipts"] allValues] ?: @[]};
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:pending format:NSPropertyListBinaryFormat_v1_0
+                                                            options:0 error:nil];
+    NSData *sealed = draftData(self.saved[@"draftKey"], data, YES);
+    NSURL *url = pendingDraftURL(), *directory = url.URLByDeletingLastPathComponent;
+    if (!sealed || !directory ||
+        ![NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil] ||
+        ![directory setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil]) return NO;
+    return [sealed writeToURL:url options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUnlessOpen error:nil];
+}
+- (void)recoverDraft {
+    NSURL *url = pendingDraftURL();
+    NSError *error = nil;
+    NSData *sealed = [NSData dataWithContentsOfURL:url options:0 error:&error];
+    if (!sealed) {
+        if (![error.domain isEqual:NSCocoaErrorDomain] || error.code != NSFileReadNoSuchFileError) {
+            // Protected files can still be unavailable during the unlock transition.
+            self.saved = nil;
+            self.loadError = errSecInteractionNotAllowed;
+        }
+        return;
+    }
+    NSData *data = draftData(self.saved[@"draftKey"], sealed, NO);
+    NSDictionary *pending = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil] : nil;
+    if (![pending isKindOfClass:NSDictionary.class] || ![pending[@"draft"] isKindOfClass:NSDictionary.class] ||
+        ![pending[@"remaining"] isKindOfClass:NSArray.class]) return;
+    NSMutableDictionary *item = [self.saved mutableCopy];
+    if ([pending[@"draft"] count]) item[@"draft"] = pending[@"draft"];
+    else [item removeObjectForKey:@"draft"];
+    NSMutableDictionary *receipts = [item[@"receipts"] mutableCopy];
+    for (NSString *digest in receipts.allKeys)
+        if (![pending[@"remaining"] containsObject:receipts[digest]]) [receipts removeObjectForKey:digest];
+    if (receipts) item[@"receipts"] = receipts;
+    self.saved = item;
+    self.localSavePending = YES;
 }
 - (BOOL)remembered {
     return self.saved != nil || self.loadError != errSecSuccess;
@@ -92,7 +171,14 @@ static BOOL validOrigin(id raw) {
     return [self save:item deferWhenLocked:NO];
 }
 - (BOOL)save:(NSDictionary *)item deferWhenLocked:(BOOL)defer {
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:item
+    NSMutableDictionary *next = [item mutableCopy];
+    // Rotate in the same commit as the recovered draft so an interrupted
+    // cleanup cannot resurrect old text or clear a later delivery receipt.
+    if (!item[@"draftKey"] || self.localSavePending) {
+        next[@"draftKey"] = newDraftKey();
+        if (!next[@"draftKey"]) return NO;
+    }
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:next
                                                               format:NSPropertyListBinaryFormat_v1_0
                                                              options:0
                                                                error:nil];
@@ -111,10 +197,15 @@ static BOOL validOrigin(id raw) {
     }
     // Only draft edits and local acknowledgements can wait for unlock. A new
     // outbound request must have a durable ID before it leaves the phone.
-    if (code != errSecSuccess && !(defer && code == errSecInteractionNotAllowed))
-        return NO;
-    self.localSavePending = code != errSecSuccess;
-    self.saved = [item copy];
+    if (code == errSecInteractionNotAllowed && defer) {
+        self.localSavePending = YES;
+        self.saved = item;
+        return [self writePendingDraft];
+    }
+    if (code != errSecSuccess) return NO;
+    if (self.localSavePending) [NSFileManager.defaultManager removeItemAtURL:pendingDraftURL() error:nil];
+    self.localSavePending = NO;
+    self.saved = next;
     self.loadError = errSecSuccess;
     return YES;
 }
@@ -126,6 +217,7 @@ static BOOL validOrigin(id raw) {
     }
     self.epoch++;
     self.cellularUntil=0;
+    [NSFileManager.defaultManager removeItemAtURL:pendingDraftURL() error:nil];
     self.saved = nil;
     self.localSavePending = NO;
     self.authenticated=NO;
@@ -236,9 +328,9 @@ static BOOL validOrigin(id raw) {
     [self session:reply];
 }
 - (void)session:(OHReply)reply {
-    if (self.localSavePending) [self save:self.saved];
     if (self.loadError != errSecSuccess)
         [self loadIdentity];
+    if (self.localSavePending) [self save:self.saved];
     if (!self.saved) {
         reply(@{@"connected": @NO, @"mode": @"paired", @"state": self.loadError == errSecDecode ? @"unreadable" : @"locked"}, nil);
         return;

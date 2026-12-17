@@ -2,7 +2,9 @@
 
 Choose **Continue on iPhone** in a Mac chat, or **Devices → Add iPhone**. On iPhone, tap **Find my Mac**, allow Local Network access and choose the name shown on your Mac. Compare both numbers before confirming on the Mac. This also works through iPhone Mirroring.
 
-The app stores its device key, the latest unsent draft and delivery receipts in the device-only Keychain. The Mac can revoke the grant. The optional **Other ways to connect** section includes Tailscale QR and manual invitations, plus session-only operator HTTPS.
+The app stores its device key, the latest unsent draft and delivery receipts in the device-only Keychain. If the phone locks during an edit, the app can save the draft and pending receipt changes in an encrypted file on this iPhone. The file uses [Apple’s Protected Unless Open data protection](https://support.apple.com/guide/security/data-protection-classes-secb010e978a/web) and is excluded from backups. After unlock, the app saves the changes to Keychain, rotates the recovery key and removes the file. Restored drafts wait for you to tap **Send**.
+
+The Mac can revoke the grant. The optional **Other ways to connect** section includes Tailscale QR and manual invitations, plus session-only operator HTTPS.
 
 For cellular use, enable the relay on the Mac, then choose **Devices → Use encrypted relay → Test cellular** on the paired iPhone. Wait for **Cellular verified**. After two minutes the app returns to automatic routing. See [away-from-home setup](../docs/MAC_IPHONE_SETUP.md#use-away-from-home) for troubleshooting.
 

@@ -5721,3 +5721,13 @@ A paired iPhone 13 on builds 17 and 18 sent five prompts in one live ChatGPT con
 Ending iPhone Mirroring during a reply produced an iOS lock-state notification on each build. The Mac finished both replies while Mirroring was closed. On build 17 the phone briefly showed a reply in progress after reconnecting. On build 18 the first view after reconnecting more than a minute later showed the finished answer. The Mac and iPhone agreed on the final total. Each prompt had one phone receipt, one run and one completion. The 1,025 streamed text fragments reproduced all five saved replies exactly, with each of the 90 numbered steps present once.
 
 Local WebKit tests simulated a suspended read and a late failure after returning to the chat. The native client used isolated storage to reproduce locked Keychain writes. After unlock it saved the pending draft and cleared acknowledged deliveries without another send. New requests still required a saved request ID before transmission. The signed app and automatic renewal snapshot matched build 18.
+
+## Recovering a draft after iPhone termination while locked — December 17, 2026
+
+On build 18, the isolated client lost the last edit when restarted before Keychain access returned. A WebKit test also found a delay between typing and handing the draft to the native client. Build 19 hands off each edit during the input event and saves pending changes to an encrypted, backup-excluded file if Keychain reports that interaction is unavailable.
+
+On the paired iPhone 13, ending iPhone Mirroring produced a lock-state notification. A temporary signed test build delayed an edit for 14 seconds. Keychain still accepted it. On the next lock the test build simulated the Keychain refusal for one delayed edit because iOS still allowed access. The phone reported the expected file protection class. The file survived forced termination and the in-place installation of regular build 19. That build restored the exact final text to the right conversation and removed the file.
+
+On regular build 19, the last character typed immediately before ending Mirroring survived forced termination 57 seconds after the lock notification. Clearing the draft and restarting again left the editor empty. The Mac still had the original five submissions and five receipts. No test draft was sent. The renewal snapshot matched the regular build.
+
+The 263 native client checks included migration, cold start while locked, repeated edits, damaged and stale files, delivery acknowledgements and revocation. WebKit tests passed on three screen layouts. Local recovery, handoff, installation, renewal, workspace tests, formatting and Clippy passed.

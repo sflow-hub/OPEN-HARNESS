@@ -41,7 +41,7 @@
   let modern = false, nearby = false, comparison = "", lastSeen = null;
   let canApproveOnPhone = true, relayAvailable = false, useRelay = false;
   let cellularTest = false, route = "", switchingRoute = false;
-  let draftTimer = null, savedKey = "", lastMarkup = "";
+  let savedKey = "", lastMarkup = "";
   let canEnterCode = false;
   let pairState = "";
   let fingerprint = "";
@@ -522,16 +522,8 @@
 
   function rememberDraft(key) {
     if (!modern || mode !== "paired" || !connected) return;
-    clearTimeout(draftTimer);
+    // Hand the edit to native now. Locking can freeze WebKit before the next timer.
     savedKey = key;
-    draftTimer = window.setTimeout(flushDraft, drafts[key] ? 250 : 0);
-  }
-
-  function flushDraft() {
-    if (!draftTimer || !savedKey) return;
-    clearTimeout(draftTimer);
-    draftTimer = null;
-    const key = savedKey;
     const current = pairingGeneration;
     const value = drafts[key] ? {key, text:drafts[key]} : {};
     if (drafts[key] && pendingReplies.has(key)) value.replyToRunId = pendingReplies.get(key);
@@ -969,8 +961,7 @@
   }
 
   function clearIdentityState() {
-    clearTimeout(draftTimer);
-    draftTimer = lastSeen = null;
+    lastSeen = null;
     lastMarkup = savedKey = "";
     agents = [];
     runs = [];
@@ -1165,13 +1156,12 @@
       if (mode === "paired" && modern) {
         if (previous) pendingReplies.set(sendingKey, replyToRunId);
         rememberDraft(sendingKey);
-        flushDraft();
       }
       const run = await bridge("create", { agentId, prompt, ...(previous ? {replyToRunId} : {}) });
       if (activePairing !== pairingGeneration) return;
       if (run?.rejected) {
         pendingReplies.delete(sendingKey);
-        if (savedKey === sendingKey) { rememberDraft(savedKey); flushDraft(); }
+        if (savedKey === sendingKey) rememberDraft(savedKey);
         throw new Error(run.rejected);
       }
       if (typeof run?.id !== "string" || !run.id || run.agent_id !== agentId || typeof run.state !== "string") {
@@ -1179,7 +1169,7 @@
       }
       delete drafts[sendingKey];
       pendingReplies.delete(sendingKey);
-      if (savedKey === sendingKey) { rememberDraft(savedKey); flushDraft(); }
+      if (savedKey === sendingKey) rememberDraft(savedKey);
       if (previous && previous.id !== replyToRunId) {
         // A replay returns the original queued snapshot. Keep the newer conversation on screen.
         await acknowledge(run);
@@ -1454,7 +1444,6 @@
       poll().catch(() => {});
       return;
     }
-    flushDraft();
     stopPoll();
     // A suspended read may never finish. Keep the pairing and in-flight sends intact.
     if (connected && !booting && !connecting) resetReads();

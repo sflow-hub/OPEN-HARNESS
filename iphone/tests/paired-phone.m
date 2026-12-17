@@ -146,6 +146,11 @@ static NSDictionary *saved(void) {
 }
 int main(void) {
     @autoreleasepool {
+        NSFileManager *files=NSFileManager.defaultManager;
+        NSURL *support=[files URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+        NSString *home=[NSProcessInfo.processInfo.environment[@"CFFIXED_USER_HOME"] stringByStandardizingPath];
+        check(home.length && [support.path hasPrefix:[home stringByAppendingString:@"/"]],@"isolated recovery directory");
+        NSURL *file=[support URLByAppendingPathComponent:@"OpenHarnessDraft/pending"];
         requests = [NSMutableArray array];
         desktop = @"https://mac.example.ts.net:9443";
         invite = @"fixture-invitation-with-high-entropy";
@@ -252,24 +257,59 @@ int main(void) {
         NSDictionary *draft=@{@"key":@"new-assistant",@"text":@"Private text"};
         NSDictionary *finalDraft=@{@"key":@"new-assistant",@"text":@"Last keystroke"};
         call(p,@{@"action":@"draft",@"value":draft},nil);
+        NSMutableDictionary *legacy=[saved() mutableCopy];
+        [legacy removeObjectForKey:@"draftKey"];
+        store[(__bridge id)kSecValueData]=[NSPropertyListSerialization dataWithPropertyList:legacy
+            format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        p=[PairedPhone new];
+        status=session(p);
+        check([status[@"draft"] isEqual:draft] && saved()[@"draftKey"] && !status[@"draftKey"],
+              @"upgrading a pairing preserves the draft and keeps the recovery key private");
         keyLocked=YES;
+        call(p,@{@"action":@"draft",@"value":@{@"key":@"new-assistant",@"text":@"First edit"}},nil);
         call(p,@{@"action":@"draft",@"value":finalDraft},nil);
         check([saved()[@"draft"] isEqual:draft],@"locked storage keeps the last durable draft");
+        NSData *sealed=[NSData dataWithContentsOfURL:file];
+        NSNumber *excluded=nil;
+        [file.URLByDeletingLastPathComponent getResourceValue:&excluded forKey:NSURLIsExcludedFromBackupKey error:nil];
+        check(sealed.length && excluded.boolValue,@"pending file is in the backup-excluded directory");
+        for (NSData *private in @[[finalDraft[@"text"] dataUsingEncoding:NSUTF8StringEncoding],saved()[@"seed"],saved()[@"draftKey"]])
+            check([sealed rangeOfData:private options:0 range:NSMakeRange(0,sealed.length)].location==NSNotFound,
+                  @"recovery file does not expose text or keys");
+        NSUInteger sent=requests.count;
+        call(p,@{@"action":@"create",@"agentId":@"assistant",@"prompt":finalDraft[@"text"]},@"unlock");
+        check(requests.count==sent && [[NSData dataWithContentsOfURL:file] isEqual:sealed],
+              @"pending recovery cannot authorize a new send or replace a durable request ID");
+        p=[PairedPhone new];
+        status=session(p);
+        check([status[@"state"] isEqual:@"locked"] && !status[@"draft"],@"no draft exposure during a locked cold start");
         keyLocked=NO;
-        session(p);
+        check([session(p)[@"draft"] isEqual:finalDraft],@"a cold start after lock restores the last keystroke");
         check([saved()[@"draft"] isEqual:finalDraft],@"resuming saves the last keystroke after unlock");
+        check(![files fileExistsAtPath:file.path],@"successful recovery removes the pending file");
         id result=call(p,@{@"action":@"create",@"agentId":@"assistant",@"prompt":finalDraft[@"text"]},nil);
         keyLocked=YES;
         call(p,@{@"action":@"draft",@"value":@{}},nil);
         call(p,@{@"action":@"received",@"requestId":result[@"deliveryReceipt"]},nil);
         check([saved()[@"receipts"] count]==1 && [saved()[@"draft"] isEqual:finalDraft],@"locked acknowledgement retains the durable retry ID");
         NSUInteger beforeUnlock=requests.count;
+        p=[PairedPhone new];
         keyLocked=NO;
         session(p);
         check(!saved()[@"draft"] && ![saved()[@"receipts"] count] && requests.count==beforeUnlock+1,
               @"unlock clears the confirmed draft and receipt locally without another send");
+        check([sealed writeToURL:file atomically:YES],@"recreate a leftover file after interrupted cleanup");
         p=[PairedPhone new];
-        check(![session(p)[@"draft"] count],@"a delivered message stays cleared after cold reopen");
+        check(![session(p)[@"draft"] count],@"a stale recovery file cannot resurrect a delivered message");
+        keyLocked=YES;
+        call(p,@{@"action":@"draft",@"value":finalDraft},nil);
+        NSMutableData *damaged=[[NSData dataWithContentsOfURL:file] mutableCopy];
+        check(damaged.length>0,@"second locked draft was written");
+        ((uint8_t *)damaged.mutableBytes)[damaged.length-1]^=1;
+        check([damaged writeToURL:file atomically:YES],@"simulate a damaged recovery file");
+        keyLocked=NO;
+        p=[PairedPhone new];
+        check(![session(p)[@"draft"] count],@"a damaged file cannot replace the Keychain draft");
         NSUInteger before=requests.count;
         call(p,@{@"action":@"draft",@"value":draft},nil);
         check(requests.count==before,@"draft never sent to Mac");
@@ -336,6 +376,7 @@ int main(void) {
         state=@"revoked";
         status=session(p);
         check([status[@"state"] isEqual:@"revoked"] && !status[@"draft"] && !p.remembered && !store,@"revocation clears identity and drafts");
+        check(![files fileExistsAtPath:file.path],@"revocation removes any remaining recovery data");
         printf("PASS %d checks of real Objective-C paired client, including Keychain persistence, protected "
                "storage, cold reopen, ambiguous create/steer/approval replay, and forget. Keychain/C wire were "
                "fixtures.\n",

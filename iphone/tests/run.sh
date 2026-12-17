@@ -8,4 +8,4 @@ xcrun clang -fobjc-arc -fblocks -I"$src" -framework Foundation -framework Securi
     -DSecItemCopyMatching=QAItemCopyMatching -DSecItemUpdate=QAItemUpdate -DSecItemAdd=QAItemAdd \
     -DSecItemDelete=QAItemDelete -DSecRandomCopyBytes=QARandomCopy \
     "$src/NearbyBrowser.m" "$src/PairedPhone.m" "$src/tests/paired-phone.m" -o "$stage/paired-phone"
-"$stage/paired-phone"
+CFFIXED_USER_HOME="$stage" "$stage/paired-phone"
