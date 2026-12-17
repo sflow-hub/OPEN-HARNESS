@@ -2,6 +2,7 @@
 
 @interface PairedPhone : NSObject
 @property(nonatomic, readonly) BOOL remembered;
+- (void)nearby:(NSDictionary *)device reply:(OHReply)reply;
 - (void)pair:(NSString *)invitation reply:(OHReply)reply;
 - (void)session:(OHReply)reply;
 - (void)perform:(NSDictionary *)message reply:(OHReply)reply;

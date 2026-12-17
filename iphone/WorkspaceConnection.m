@@ -34,7 +34,8 @@ static BOOL validIdentifier(NSString *value) {
 }
 
 - (NSDictionary *)status {
-    return @{@"mode": @"https", @"connected": @(self.verified), @"host": self.verified ? self.origin.absoluteString : @""};
+    return @{@"mode": @"https", @"connected": @(self.verified), @"host": self.verified ? self.origin.absoluteString : @"",
+             @"canFind": @YES, @"canEnterCode": @YES};
 }
 
 - (void)disconnect {
@@ -96,10 +97,10 @@ static BOOL validIdentifier(NSString *value) {
         [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     }
     [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *networkError) {
-        if (session != self.session) { reply(nil, body ? @"Connection changed before delivery was confirmed. Check Activity before retrying." : @"Connection changed."); return; }
+        if (session != self.session) { reply(nil, body ? @"Connection changed before delivery was confirmed. Check Chats before retrying." : @"Connection changed."); return; }
         NSInteger status = [(NSHTTPURLResponse *)response statusCode];
         if (networkError) {
-            reply(nil, body ? @"Delivery could not be confirmed. Check Activity before trying again." : @"Could not reach the coordinator. Check HTTPS, your network, and your VPN.");
+            reply(nil, body ? @"Delivery could not be confirmed. Check Chats before trying again." : @"Could not reach the coordinator. Check HTTPS, your network, and your VPN.");
             return;
         }
         if (status >= 300 && status < 400) { reply(nil, @"Use the coordinator’s direct HTTPS address. It returned a redirect."); return; }

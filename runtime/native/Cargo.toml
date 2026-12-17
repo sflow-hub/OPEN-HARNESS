@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 libc = "0.2"
 open-harness-runner = { path = "../rust-runner" }
+open-harness-link = { path = "../phone-link" }
 openssl = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls-vendored"] }

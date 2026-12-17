@@ -236,6 +236,24 @@ fn main() {
                                 paths.push(directory);
                             }
                         }
+                        // Only resume an existing, dedicated profile. Never switch the user's default Docker context.
+                        if let (Some(tools), Some(home)) = (std::env::var_os("OPEN_HARNESS_ENGINE_DIR"),std::env::var_os("HOME")) {
+                            let bin = std::path::PathBuf::from(tools).join("bin");
+                            let profile = std::path::PathBuf::from(home).join(".colima/open-harness");
+                            if bin.is_absolute() && bin.join("colima").is_file() && profile.join("colima.yaml").is_file() {
+                                paths.insert(0,bin.clone());
+                                service_env.insert("DOCKER_CONTEXT".into(),"colima-open-harness".into());
+                                service_env.insert("OPEN_HARNESS_MANAGED_ENGINE".into(),"colima".into());
+                                if std::os::unix::net::UnixStream::connect(profile.join("docker.sock")).is_err() {
+                                    let path=std::env::join_paths(&paths)?;
+                                    thread::spawn(move || {
+                                        let _=std::process::Command::new(bin.join("colima"))
+                                            .args(["start","open-harness","--activate=false","--ssh-config=false"])
+                                            .env("PATH",path).stdin(std::process::Stdio::null()).status();
+                                    });
+                                }
+                            }
+                        }
                         service_env.insert(
                             "PATH".into(),
                             std::env::join_paths(paths)?.to_string_lossy().into_owned(),
@@ -292,6 +310,7 @@ fn main() {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 // Also follow turns when attached to a coordinator with the older dashboard.
                 .initialization_script(include_str!("../../../runtime/native/src/dashboard/conversation.js"))
+                .initialization_script(include_str!("shared-upload.js"))
                 .title("Open Harness")
                 .inner_size(1440.0, 960.0)
                 .min_inner_size(390.0, 640.0)

@@ -26,7 +26,6 @@ pub fn attr(s: &str) -> String {
 
 const TABS: &[(&str, &str)] = &[
     ("agents", "Agents"),
-    ("jobs", "Jobs"),
     ("profile", "Profile"),
     ("memory", "Memory"),
     ("skills", "Skills"),
@@ -37,7 +36,6 @@ const TABS: &[(&str, &str)] = &[
     ("files", "Files"),
     ("machines", "Machines"),
     ("setup", "Set up"),
-    ("phone", "Remote access"),
 ];
 
 pub struct Page {
@@ -51,13 +49,28 @@ pub struct Page {
 }
 
 pub fn page(p: Page) -> Html<String> {
-    let mut tabs = String::new();
-    for (id, label) in TABS {
-        let active = if *id == p.panel { " active" } else { "" };
-        tabs.push_str(&format!(
-            r#"<a class="tab{active}" href="/ui/{id}">{label}</a>"#
-        ));
-    }
+    let tab = |(id, label): &(&str, &str)| {
+        let (active, current) = if *id == p.panel {
+            (" active", r#" aria-current="page""#)
+        } else {
+            ("", "")
+        };
+        format!(r#"<a class="tab{active}"{current} href="/ui/{id}">{label}</a>"#)
+    };
+    let primary = [
+        ("jobs", "Chats"),
+        ("approvals", "Approvals"),
+        ("phone", "Devices"),
+    ]
+    .iter()
+    .map(tab)
+    .collect::<String>();
+    let advanced = TABS.iter().map(tab).collect::<String>();
+    let expanded = if TABS.iter().any(|(id, _)| *id == p.panel && *id != "setup") {
+        "open"
+    } else {
+        ""
+    };
     let notice = p
         .notice
         .as_ref()
@@ -88,10 +101,11 @@ pub fn page(p: Page) -> Html<String> {
 <body>
   <header class="top">
     <div class="brand">
-      <strong>Open Harness</strong>
-      <span class="muted">{status}</span>
+      <span class="ohmark" aria-hidden="true">H</span><strong>Open Harness</strong>
     </div>
-    <nav class="tabs" aria-label="Sections">{tabs}</nav>
+    <nav class="tabs" aria-label="Sections">{primary}
+      <details {expanded}><summary>Advanced</summary>{advanced}<span class="muted">{status}</span></details>
+    </nav>
     <form method="post" action="/ui/signout" class="row">
       <input type="hidden" name="csrf" value="{csrf}" />
       <button type="submit" class="subtle">Sign out</button>

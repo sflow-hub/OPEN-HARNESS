@@ -1,7 +1,8 @@
 // Follow a conversation across devices while keeping any in-progress draft in place.
 (() => {
   const jobPath = /^\/ui\/jobs\/[\w-]+$/;
-  if (window !== window.top || !jobPath.test(location.pathname) || window.openHarnessConversationWatch) return;
+  const browsing = location.pathname === "/ui/jobs";
+  if (window !== window.top || (!browsing && !jobPath.test(location.pathname)) || window.openHarnessConversationWatch) return;
   window.openHarnessConversationWatch = true;
 
   function conversation(doc) {
@@ -10,13 +11,22 @@
 
   let checking = false;
   async function check() {
-    const current = conversation(document);
+    const current = browsing ? document.querySelector("[data-chat-list]") : conversation(document);
     if (checking || document.hidden || !current || document.querySelector('meta[http-equiv="refresh"]')) return;
     checking = true;
     try {
-      const response = await fetch(location.pathname, { cache: "no-store", mode: "same-origin", redirect: "error" });
+      const number = new URLSearchParams(location.search).get("page");
+      const path = browsing && /^\d+$/.test(number) ? location.pathname + "?page=" + number : location.pathname;
+      const response = await fetch(path, { cache: "no-store", mode: "same-origin", redirect: "error" });
       if (!response.ok) return;
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (browsing) {
+        const updated = page.querySelector("[data-chat-list]");
+        if (updated && !updated.isEqualNode(current) && !current.contains(document.activeElement)) {
+          current.replaceWith(updated);
+        }
+        return;
+      }
       const updated = conversation(page);
       const latest = updated?.querySelector(':scope > a[href]')?.getAttribute("href");
       if (!latest || !jobPath.test(latest) || latest === location.pathname) return;

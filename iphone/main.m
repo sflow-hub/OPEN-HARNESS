@@ -2,6 +2,7 @@
 #import <WebKit/WebKit.h>
 #import "WorkspaceConnection.h"
 #import "PairedPhone.h"
+#import "NearbyBrowser.h"
 #import "InvitationScanner.h"
 
 @interface HarnessViewController : UIViewController <WKNavigationDelegate, WKScriptMessageHandlerWithReply>
@@ -9,6 +10,8 @@
 @property (nonatomic, strong) NSURL *page;
 @property (nonatomic, strong) WorkspaceConnection *workspace;
 @property (nonatomic, strong) PairedPhone *phone;
+@property (nonatomic, copy) NSString *pendingOrigin;
+@property (nonatomic, strong) NearbyBrowser *browser;
 @end
 
 @implementation HarnessViewController
@@ -28,7 +31,8 @@
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [self.web.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [self.web.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        // Keep the header in place when iOS presents the keyboard or its hardware keyboard toolbar.
+        [self.web.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor],
         [self.web.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [self.web.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor]
     ]];
@@ -59,14 +63,54 @@
     id action = message.body[@"action"];
     if ([action isEqual:@"session"]) {
         if(self.phone.remembered) [self.phone session:reply]; else reply(self.workspace.status, nil);
+    } else if ([action isEqual:@"nearby"]) {
+        if(self.phone.remembered||[self.workspace.status[@"connected"] boolValue]||self.presentedViewController){reply(nil,@"Disconnect first.");return;}
+        UIAlertController *list=[UIAlertController alertControllerWithTitle:@"Find my Mac" message:@"Looking on this Wi-Fi network…" preferredStyle:UIAlertControllerStyleAlert];
+        self.browser=[NearbyBrowser new];
+        [list addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
+            [self.browser cancel]; reply(self.workspace.status,nil);
+        }]];
+        [self presentViewController:list animated:YES completion:nil];
+        [self.browser find:nil completion:^(NSArray<NSDictionary *> *results,NSString *error){
+            list.message=results.count?@"Choose the name shown in Devices on your Mac.":(error?:@"No Mac found. Choose Devices → Add iPhone on the Mac. Check Wi-Fi and allow Local Network access for Open Harness in Settings.");
+            for(NSDictionary *device in results){
+                [list addAction:[UIAlertAction actionWithTitle:device[@"name"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
+                    [self.phone nearby:device reply:reply];
+                }]];
+            }
+        }];
     } else if ([action isEqual:@"pair"]) {
         if(self.phone.remembered || [self.workspace.status[@"connected"] boolValue] || self.presentedViewController){reply(nil,@"Disconnect the current workspace first.");return;}
+        void (^finish)(NSString *) = ^(NSString *value) {
+            if (value) [self.phone pair:value reply:reply];
+            else reply(self.workspace.status, nil);
+        };
+        if ([message.body[@"manual"] isEqual:@YES]) {
+            [InvitationScanner enterCodeFrom:self completion:finish];
+            return;
+        }
         InvitationScanner *scanner=[InvitationScanner new];scanner.modalPresentationStyle=UIModalPresentationFullScreen;
-        scanner.finish=^(NSString *value){if(value)[self.phone pair:value reply:reply];else reply(nil,@"Pairing cancelled.");};
+        scanner.finish=finish;
         [self presentViewController:scanner animated:YES completion:nil];
     }
     else if ([action isEqual:@"connect"]) { [self askToConnect:reply]; }
-    else if ([action isEqual:@"disconnect"]) { if(self.phone.remembered) [self.phone forget:reply]; else { [self.workspace disconnect]; reply(self.workspace.status, nil); } }
+    else if ([action isEqual:@"disconnect"]) {
+        self.pendingOrigin = nil;
+        if (self.phone.remembered) {
+            if(self.presentedViewController){reply(nil, @"Close the open dialog first.");return;}
+            UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Forget this Mac?"
+                message:@"This removes the connection and unsent drafts from this iPhone. You’ll need to pair again."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
+                reply(@{@"cancelled":@YES},nil);
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Forget Mac" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
+                [self.phone forget:^(id result, NSString *error) { reply(error ? nil : self.workspace.status,error); }];
+            }]];
+            [self presentViewController:alert animated:YES completion:nil];
+        }
+        else { [self.workspace disconnect]; reply(self.workspace.status, nil); }
+    }
     else if(self.phone.remembered){[self.phone perform:message.body reply:reply];}
     else { [self.workspace perform:message.body reply:reply]; }
 }
@@ -81,7 +125,7 @@
     [form addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.placeholder = @"https://agents.example.com";
         field.accessibilityLabel = @"Coordinator HTTPS address";
-        field.text = [NSUserDefaults.standardUserDefaults stringForKey:@"workspaceOrigin"];
+        field.text = self.pendingOrigin ?: [NSUserDefaults.standardUserDefaults stringForKey:@"workspaceOrigin"];
         field.keyboardType = UIKeyboardTypeURL;
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -96,18 +140,30 @@
     }];
     __weak UIAlertController *weakForm = form;
     [form addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
-        reply(nil, @"Connection cancelled.");
+        self.pendingOrigin = nil;
+        reply(self.workspace.status, nil);
     }]];
-    [form addAction:[UIAlertAction actionWithTitle:@"Connect" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    UIAlertAction *connect = [UIAlertAction actionWithTitle:@"Connect" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         NSArray<UITextField *> *fields = weakForm.textFields;
         NSURL *origin = [WorkspaceConnection originFromString:fields.firstObject.text];
         NSString *token = fields.lastObject.text;
         fields.lastObject.text = @"";
         [self.workspace connectTo:origin token:token reply:^(id result, NSString *error) {
+            self.pendingOrigin = error ? origin.absoluteString : nil;
             if (!error) [NSUserDefaults.standardUserDefaults setObject:origin.absoluteString forKey:@"workspaceOrigin"];
             reply(result, error);
         }];
-    }]];
+    }];
+    connect.enabled = NO;
+    [form addAction:connect];
+    for (UITextField *field in form.textFields) {
+        [field addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            NSArray<UITextField *> *fields = weakForm.textFields;
+            NSString *token = [fields.lastObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            connect.enabled = [WorkspaceConnection originFromString:fields.firstObject.text] != nil &&
+                token.length && [token rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound;
+        }] forControlEvents:UIControlEventEditingChanged];
+    }
     [self presentViewController:form animated:YES completion:nil];
 }
 @end

@@ -7,5 +7,5 @@ trap 'rm -rf "$stage"' EXIT
 xcrun clang -fobjc-arc -fblocks -I"$src" -framework Foundation -framework Security \
     -DSecItemCopyMatching=QAItemCopyMatching -DSecItemUpdate=QAItemUpdate -DSecItemAdd=QAItemAdd \
     -DSecItemDelete=QAItemDelete -DSecRandomCopyBytes=QARandomCopy \
-    "$src/PairedPhone.m" "$src/tests/paired-phone.m" -o "$stage/paired-phone"
+    "$src/NearbyBrowser.m" "$src/PairedPhone.m" "$src/tests/paired-phone.m" -o "$stage/paired-phone"
 "$stage/paired-phone"

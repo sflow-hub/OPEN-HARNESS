@@ -1,9 +1,10 @@
 #import "PairedPhone.h"
+#import "NearbyBrowser.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
 
 typedef struct OHPhone OHPhone;
-extern OHPhone *oh_phone_new(const uint8_t *, const char *);
+extern OHPhone *oh_phone_new(const uint8_t *, const char *, BOOL);
 extern char *oh_phone_id(const OHPhone *);
 extern char *oh_phone_call(const OHPhone *, const char *);
 extern void oh_phone_string_free(char *);
@@ -44,6 +45,9 @@ static BOOL validOrigin(id raw) {
 @property(nonatomic, copy) NSDictionary *saved;
 @property(nonatomic) NSUInteger epoch;
 @property(nonatomic) OSStatus loadError;
+@property(nonatomic,strong) NearbyBrowser *rediscovery;
+@property(nonatomic) BOOL authenticated;
+@property(nonatomic) NSTimeInterval cellularUntil;
 @end
 @implementation PairedPhone
 - (instancetype)init {
@@ -71,7 +75,9 @@ static BOOL validOrigin(id raw) {
                                                                        options:0
                                                                         format:nil
                                                                          error:nil];
-        if ([item isKindOfClass:NSDictionary.class] && validOrigin(item[@"desktop"]) &&
+        if ([item isKindOfClass:NSDictionary.class] && (validOrigin(item[@"desktop"]) ||
+            ([item[@"desktop"] isKindOfClass:NSString.class] && [item[@"desktop"] hasPrefix:@"nearby|"] &&
+            [item[@"desktop"] componentsSeparatedByString:@"|"].count==3 && hexID([item[@"desktop"] componentsSeparatedByString:@"|"][1]))) &&
             [item[@"seed"] isKindOfClass:NSData.class] && [item[@"seed"] length] == 32)
             self.saved = item;
         else
@@ -112,7 +118,11 @@ static BOOL validOrigin(id raw) {
         return;
     }
     self.epoch++;
+    self.cellularUntil=0;
     self.saved = nil;
+    self.authenticated=NO;
+    [self.rediscovery cancel];
+    self.rediscovery=nil;
     self.loadError = errSecSuccess;
     dispatch_async(self.queue, ^{
       oh_phone_free(self.handle);
@@ -127,11 +137,20 @@ static BOOL validOrigin(id raw) {
         return;
     }
     NSString *json = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    if(self.cellularUntil && self.cellularUntil <= NSProcessInfo.processInfo.systemUptime){
+        self.cellularUntil=0;
+        [self resetTransport];
+    }
+    BOOL cellular=self.cellularUntil!=0;
     NSDictionary *identity = self.saved;
     NSUInteger epoch = self.epoch;
     dispatch_async(self.queue, ^{
-      if (!self.handle)
-          self.handle = oh_phone_new([identity[@"seed"] bytes], [identity[@"desktop"] UTF8String]);
+      if (!self.handle) {
+          NSString *address=identity[@"desktop"];
+          if (identity[@"relay"] && [identity[@"useRelay"] boolValue] && [address hasPrefix:@"nearby|"])
+              address=[address stringByAppendingFormat:@"|%@",identity[@"relay"]];
+          self.handle = oh_phone_new([identity[@"seed"] bytes], address.UTF8String, cellular);
+      }
       NSString *peer = takeString(oh_phone_id(self.handle));
       NSString *result = takeString(oh_phone_call(self.handle, json.UTF8String));
       NSDictionary *frame =
@@ -148,6 +167,43 @@ static BOOL validOrigin(id raw) {
       });
     });
 }
+- (void)resetTransport {
+    dispatch_async(self.queue,^{oh_phone_free(self.handle); self.handle=NULL;});
+}
+- (void)nearby:(NSDictionary *)device reply:(OHReply)reply {
+    if(self.remembered){reply(nil,@"Forget your current Mac before pairing another one.");return;}
+    NSMutableData *seed=[NSMutableData dataWithLength:32];
+    if(![device[@"desktop"] hasPrefix:@"nearby|"]||SecRandomCopyBytes(kSecRandomDefault,32,seed.mutableBytes)!=errSecSuccess ||
+       ![self save:@{@"desktop":device[@"desktop"],@"name":device[@"name"],@"seed":seed,@"starting":@YES}]){
+        reply(nil,@"Unlock your iPhone to save this connection.");return;
+    }
+    self.epoch++;
+    [self call:@{@"action":@"nearbyPair"} then:^(NSDictionary *frame,NSString *peer){
+        NSString *code=frame[@"comparison"];
+        if(![frame[@"ok"] isEqual:@YES]||![code isKindOfClass:NSString.class]||code.length!=9||![frame[@"value"][@"state"] isEqual:@"pending"]){
+            [self forget:^(id result,NSString *error){reply(nil,error?:@"Pairing didn’t start. On the Mac, choose Devices → Add iPhone and try again.");}];
+            return;
+        }
+        NSMutableDictionary *record=[self.saved mutableCopy];
+        [record removeObjectForKey:@"starting"];
+        record[@"comparison"]=code;
+        if(![self save:record]){reply(nil,@"Couldn’t save this connection. Pair again.");return;}
+        [self session:reply];
+    }];
+}
+- (void)rediscover {
+    if(self.rediscovery)return;
+    NSUInteger epoch=self.epoch;
+    NSString *key=[self.saved[@"desktop"] componentsSeparatedByString:@"|"][1];
+    self.rediscovery=[NearbyBrowser new];
+    [self.rediscovery find:key completion:^(NSArray *results,NSString *error){
+        self.rediscovery=nil;
+        if(epoch!=self.epoch||!results.count)return;
+        NSMutableDictionary *updated=[self.saved mutableCopy];
+        updated[@"desktop"]=results.firstObject[@"desktop"];
+        if([self save:updated])[self resetTransport];
+    }];
+}
 - (void)pair:(NSString *)invitation reply:(OHReply)reply {
     if (self.remembered) {
         reply(nil, @"Forget the current desktop before pairing again.");
@@ -160,7 +216,7 @@ static BOOL validOrigin(id raw) {
     if (![item isKindOfClass:NSDictionary.class] || ![item[@"v"] isEqual:@2] || !validOrigin(item[@"desktop"]) ||
         ![item[@"invite"] isKindOfClass:NSString.class] || ![item[@"invite"] length] ||
         [item[@"invite"] length] > 128) {
-        reply(nil, @"Use the pairing code from Remote Access in Open Harness.");
+        reply(nil, @"Use the pairing code from Devices → Advanced · Tailscale on your Mac.");
         return;
     }
     NSMutableData *seed = [NSMutableData dataWithLength:32];
@@ -179,6 +235,8 @@ static BOOL validOrigin(id raw) {
         reply(@{@"connected": @NO, @"mode": @"paired", @"state": self.loadError == errSecDecode ? @"unreadable" : @"locked"}, nil);
         return;
     }
+    if(self.saved[@"starting"]){[self forget:^(id r,NSString *err){reply(r,err);}];return;}
+    BOOL local=[self.saved[@"desktop"] hasPrefix:@"nearby|"];
     NSString *invite = self.saved[@"invite"];
     NSDictionary *req =
         invite ? @{@"action" : @"pair", @"invite" : invite, @"name" : @"iPhone"} : @{@"action" : @"session"};
@@ -207,6 +265,37 @@ static BOOL validOrigin(id raw) {
             } else if (frame && !v && [frame[@"status"] integerValue] < 500) {
                 state = invite ? @"expired" : @"unavailable";
             }
+            if(local && !frame){
+                // Drop stale sockets after a Wi-Fi / mobile network change. Away from
+                // home, local discovery won't find the Mac to trigger a reset.
+                if([self.saved[@"useRelay"] boolValue])[self resetTransport];
+                if(!self.cellularUntil)[self rediscover];
+            }
+            self.authenticated=[state isEqual:@"paired"] && [v[@"connected"] isEqual:@YES];
+            if(self.authenticated && local){
+                NSMutableDictionary *updated=[self.saved mutableCopy];
+                [updated removeObjectForKey:@"comparison"];
+                if([v[@"relay"] isKindOfClass:NSString.class] && [v[@"relay"] length]<300)updated[@"relay"]=v[@"relay"];
+                if(![v[@"away"] boolValue]){self.cellularUntil=0;[updated removeObjectForKey:@"useRelay"];[updated removeObjectForKey:@"relay"];}
+                if(![updated isEqual:self.saved]){
+                    BOOL reload=[self.saved[@"useRelay"] boolValue];
+                    if([self save:updated]&&reload)[self resetTransport];
+                }
+            }
+            if (local && [state isEqual:@"revoked"]) {
+                NSString *mac=self.saved[@"name"] ?: @"Your Mac";
+                [self forget:^(id result,NSString *error) {
+                    if(error){reply(nil,error);return;}
+                    reply(@{@"mode":@"paired",@"state":@"revoked",@"host":mac,@"nearby":@YES,
+                            @"canFind":@YES,@"canEnterCode":@YES,@"connected":@NO},nil);
+                }];
+                return;
+            }
+            if([@[@"revoked",@"unknown",@"expired"] containsObject:state]&&self.saved[@"draft"]){
+                NSMutableDictionary *clear=[self.saved mutableCopy];
+                [clear removeObjectForKey:@"draft"];
+                [self save:clear];
+            }
             NSMutableArray *groups = [NSMutableArray array];
             if (hexID(fingerprint))
                 for (NSUInteger i = 0; i < 64; i += 8)
@@ -216,7 +305,14 @@ static BOOL validOrigin(id raw) {
                     @"mode" : @"paired",
                     @"state" : state,
                     @"connected" : @([state isEqual:@"paired"] && [v[@"connected"] isEqual:@YES]),
-                    @"host" : self.saved[@"desktop"],
+                    @"host" : self.saved[@"name"] ?: self.saved[@"desktop"],
+                    @"canFind" : @YES, @"nearby" : @(local), @"comparison": self.saved[@"comparison"] ?: @"",
+                    @"handoff": v[@"handoff"] ?: @"",
+                    @"draft": self.authenticated ? (self.saved[@"draft"] ?: @{}) : @{},
+                    @"approvals": (local ? [v[@"approvals"] isEqual:@YES] : ![v[@"approvals"] isEqual:@NO]) ? @YES : @NO,
+                    @"cellularTest": @(self.cellularUntil>0),
+                    @"route": frame[@"route"] ?: @"",
+                    @"relayAvailable": self.saved[@"relay"] ? @YES : @NO,@"useRelay":self.saved[@"useRelay"] ?: @NO,
                     @"fingerprint" : [groups componentsJoinedByString:@" "]
                 },
                 nil);
@@ -224,6 +320,50 @@ static BOOL validOrigin(id raw) {
 }
 - (void)perform:(NSDictionary *)message reply:(OHReply)reply {
     NSString *action = message[@"action"];
+    if([action isEqual:@"cancelPairing"] && self.saved[@"comparison"]){
+        NSUInteger epoch=self.epoch;
+        [self call:@{@"action":@"cancelPairing"} then:^(NSDictionary *frame,NSString *fingerprint){
+            if(epoch!=self.epoch){reply(nil,@"Pairing changed.");return;}
+            [self forget:reply];
+        }];
+        return;
+    }
+    if([action isEqual:@"draft"] && self.saved && !self.saved[@"invite"] && !self.saved[@"comparison"]){
+        NSDictionary *draft=message[@"value"];
+        if(![draft isKindOfClass:NSDictionary.class]||[NSJSONSerialization dataWithJSONObject:draft options:0 error:nil].length>64000){reply(nil,@"Draft too long.");return;}
+        NSMutableDictionary *record=[self.saved mutableCopy];
+        if(draft.count)record[@"draft"]=draft;else [record removeObjectForKey:@"draft"];
+        if(![self save:record]){reply(nil,@"Unlock your iPhone to save this draft.");return;}
+        reply(@{},nil);return;
+    }
+    if([action isEqual:@"cellularTest"] && [self.saved[@"useRelay"] boolValue] && self.saved[@"relay"]){
+        BOOL start=[message[@"enabled"] isEqual:@YES];
+        if(start&&!self.authenticated){reply(nil,@"Reconnect before testing cellular.");return;}
+        [self.rediscovery cancel];
+        self.rediscovery=nil;
+        self.cellularUntil=start ? NSProcessInfo.processInfo.systemUptime+120 : 0;
+        if(start){
+            NSTimeInterval deadline=self.cellularUntil;
+            __weak PairedPhone *weakPhone=self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                PairedPhone *phone=weakPhone;
+                if(phone.cellularUntil==deadline){
+                    phone.cellularUntil=0;
+                    [phone resetTransport];
+                }
+            });
+        }
+        [self resetTransport];
+        reply(@{@"cellularTest":@(start)},nil);return;
+    }
+    if([action isEqual:@"relay"]&&self.saved[@"relay"]){
+        NSMutableDictionary *record=[self.saved mutableCopy];
+        record[@"useRelay"]=@([message[@"enabled"] isEqual:@YES]);
+        if(![self save:record]){reply(nil,@"Couldn’t save your relay preference.");return;}
+        self.cellularUntil=0;
+        [self resetTransport];
+        reply(@{@"useRelay":record[@"useRelay"]},nil);return;
+    }
     if ([action isEqual:@"received"] && self.saved) {
         NSString *requestId = message[@"requestId"];
         if (![requestId isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:requestId]) {
@@ -245,6 +385,7 @@ static BOOL validOrigin(id raw) {
         return;
     }
     NSDictionary *fields = @{
+        @"opened" : @[ @"id" ],
         @"agents" : @[],
         @"runs" : @[],
         @"machines" : @[],
@@ -275,7 +416,7 @@ static BOOL validOrigin(id raw) {
             [self.saved[@"receipts"] mutableCopy] ?: [NSMutableDictionary dictionary];
         if (!receipts[digest]) {
             if (receipts.count >= 128) {
-                reply(nil, @"128 requests have unconfirmed delivery. Retry a previous request with the same contents, or check Activity before forgetting this desktop.");
+                reply(nil, @"128 requests have unconfirmed delivery. Retry a previous request with the same contents, or check Chats before forgetting this Mac.");
                 return;
             }
             receipts[digest] = NSUUID.UUID.UUIDString;

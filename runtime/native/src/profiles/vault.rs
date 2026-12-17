@@ -227,6 +227,15 @@ impl Vault {
     }
 }
 pub fn control_token(root: &Path) -> Result<String> {
+    internal_secret(root, "controlToken")
+}
+pub fn link_seed(root: &Path) -> Result<[u8; 32]> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let raw = URL_SAFE_NO_PAD.decode(internal_secret(root, "phoneLinkKey")?)?;
+    raw.try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid device identity in the workspace vault."))
+}
+fn internal_secret(root: &Path, key: &str) -> Result<String> {
     // The operator CLI can request the token while the service initializes a fresh
     // workspace. Only one process may mint the first token for this vault.
     let lock = fs::OpenOptions::new()
@@ -239,11 +248,15 @@ pub fn control_token(root: &Path) -> Result<String> {
         .open(root.join("native-credentials.lock"))?;
     lock.lock()?;
     let mut vault = Vault::load(root)?;
-    if let Some(token) = vault.values.get("controlToken").filter(|t| !t.is_empty()) {
+    if let Some(token) = vault.values.get(key).filter(|t| !t.is_empty()) {
         return Ok(token.clone());
     }
-    let token = format!("{}{}", crate::id(), crate::id());
-    vault.values.insert("controlToken".into(), token.clone());
+    let token = if key == "controlToken" {
+        format!("{}{}", crate::id(), crate::id())
+    } else {
+        crate::machines::random()?
+    };
+    vault.values.insert(key.into(), token.clone());
     vault.save()?;
     Ok(token)
 }

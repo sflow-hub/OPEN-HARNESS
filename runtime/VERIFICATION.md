@@ -1,5 +1,214 @@
 # Runtime verification
 
+## Automatic personal iPhone renewal — December 16, 2026
+
+- Enabled the local launch agent for the paired iPhone 13 and signed build 13.
+  The initial background job requested a fresh Xcode profile, replacing the
+  December 21 expiration with December 23. Verified the new profile matched
+  Xcode's cache and the installation path changed on the USB-connected phone.
+  The bundle identifier, signing team, app entitlements and build stayed the same.
+- Reopened through iPhone Mirroring without a new trust or pairing prompt.
+  The previous chat ended in 60. Devices showed the saved chats-only grant,
+  a direct encrypted connection and relay enabled. No new chat was sent.
+- Verified busy-app detection on-device, pausing and resuming the job,
+  and repeat checks outside the renewal window. Eleven renewal fixture tests
+  and eight installer tests passed. Wireless discovery was covered by
+  fixtures. Only USB was used for the live install. A full week of operation,
+  wireless installation and the last-day notice remain untested on hardware.
+
+## Cellular access on a personal iPhone — December 16, 2026
+
+- Enabled the encrypted relay on the Mac and the already paired iPhone 13.
+  The original grant remained chat-only. The dashboard continued to listen
+  on loopback. The phone still had Wi-Fi for iPhone Mirroring.
+- In the iPhone app, selected Test cellular. Direct QUIC addresses and IP
+  transports were disabled for that client. A local adapter accepted only
+  the authenticated connection to the pinned relay. Network.framework
+  required cellular and confirmed the path used cellular without Wi-Fi.
+- In that mode, sent 9+24 and received 33. Sent +5 and received 38 in the
+  same chat. Verified both messages and both answers on the Mac. Continue
+  on iPhone opened that chat from Devices while the test was active.
+- The two-minute timeout returned to a direct encrypted connection with an
+  unsent draft intact. Cleared that test draft. Restarted the Mac app during
+  a second cellular session. The phone resumed fetching authenticated data
+  without pairing again. End cellular test also restored direct routing.
+- These two live turns used the configured plan. They ran with phone build
+  10. Build 11 additionally requires confirmation from the native adapter
+  before returning the relay response. Build 11 displayed **Cellular verified**.
+  Checked the signed app, provisioning and bundled web resources.
+- Installed signed Mac build 13. Verified the AC-only power assertion
+  belongs to the coordinator, the matching HTTPS setup guidance and one
+  chat-only grant. All 128 Rust workspace tests, Clippy, formatting, 164
+  native client checks, eight installer tests, both phone UI suites and
+  desktop handoff passed. The automated tests use isolated fixtures.
+- Repeated the test with iPhone build 11 and Mac build 13. Reopened the
+  earlier conversation over cellular. A third live turn (+4) returned 42
+  and appeared once on both screens. The prior messages briefly disappeared
+  while the reply was queued. Reproduced it with a delayed transcript in
+  WebKit, then verified all three layouts retained both prior turns during
+  the delay. Installed phone build 12 and rechecked its signing, version,
+  resources, native checks, WebKit handoff and recovery.
+- On signed phone build 12, confirmed the cellular path, handed off the chat
+  from Mac build 13 and sent +8. All three earlier turns stayed visible in
+  both Queued and Running states. The answer 50 appeared on both devices.
+  Ending the diagnostic returned to a direct encrypted connection.
+- On a longer chat, +7 returned 57 over cellular. The heading containing
+  the reply status had scrolled out of view. Added inline progress in phone
+  build 13. WebKit covered delayed creation, queuing, in-progress recovery,
+  visible Retry, streaming and completion on three phone layouts. On the
+  signed build the iPhone showed the waiting status below +3, followed by
+  60. The Mac showed the same six-turn chat without duplicates. After the
+  two-minute test, the phone returned to the direct encrypted route on its
+  own and reopened the last answer.
+- With Tailscale connected on the iPhone and Mac, verified direct pings
+  in both directions. The phone showed **Cellular verified** before and
+  after the last turn via the encrypted Iroh relay. Tailscale still had
+  access to Wi-Fi. Network-wide HTTPS stayed disabled, with no Serve
+  listener on port 9443 and no Funnel enabled on this Mac.
+- The carrier test is scoped to Open Harness. A physical Wi-Fi departure,
+  a carrier handoff between towers and overnight operation remain untested.
+  Tailscale HTTPS is an independent route, excluded from these chat results.
+
+## Local Mac and iPhone deployment — December 16, 2026
+
+- Installed Open Harness 0.4.0 build 10 in Applications and Open Harness 1.1
+  build 9 on a USB-connected iPhone 13. Verified both signatures, the same
+  Mac signing requirements across upgrades, and the installed iPhone bundle,
+  profile, device and web resources. These are personal development builds.
+- Through iPhone Mirroring, used Find my Mac and checked equal eight-digit
+  numbers before confirming the phone. The Mac had its existing ChatGPT
+  connection. A conversation about Cedar opened on the phone. An unsent
+  follow-up survived a cold launch. Sending it once produced CEDAR on both
+  devices. The Mac received the phone turn automatically.
+- Fixed the phone’s approval label after a numeric false value appeared as
+  enabled. The grant remained restricted on the coordinator. Verified Chats
+  only on both devices, the Approvals guidance, Advanced staying expanded
+  through refresh and cancellation of the native Forget Mac prompt.
+- Quit the Mac app with an idle workspace. The phone showed an offline
+  warning, disabled sending and retained a draft. It reconnected after
+  restarting the Mac on a new port. The same pairing survived both app upgrades.
+- Started 7+6 from the iPhone and received 13. With Mac build 10 and iPhone build 8, sent +1
+  from iPhone and received 14. The Mac chat list followed the new turn while
+  preserving an independent draft. The refreshed conversation contained
+  each turn once. Continue on iPhone and Back returned to the correct views.
+  Rapid simulated typing via Mirroring intermittently dropped or reordered
+  characters. Reconnecting Mirroring helped. Verified text before submission.
+- Ran the local signing shortcut to install iPhone build 9 with updated
+  descriptions for private HTTPS and the renamed screens. After the upgrade,
+  iPhone Mirroring showed the saved pairing, Chats only and both answers.
+- All 126 Rust workspace tests, formatting, workspace and desktop Clippy,
+  device-target Rust Clippy, Objective-C client checks (124), eight installer
+  tests and both iPhone WebKit suites passed. WebKit covered iPhone SE,
+  iPhone 13 and iPhone 13 landscape with native callbacks supplied by fixtures.
+  The WebKit handoff test used an isolated coordinator, a mock worker and
+  the phone socket. It verified setup draft recovery, list refresh, file
+  upload, duplicate rejection, handoff and revocation.
+- The Mac uses the existing dedicated Colima profile. On-device tests used a
+  private local network. Relay, phone approvals and Tailscale Serve remained
+  off. No cellular trial, fresh user study, overnight trial, public notarization
+  or TestFlight release was performed. The new pairing transport needs
+  independent review before public release.
+
+## Local Mac and iPhone deployment — December 15, 2026
+
+- The installed Mac app connected to ChatGPT. The setup conversation returned
+  “Ready”. In WebKit, **Send reply** asked for the previous word in uppercase and
+  returned “READY”. Both turns appeared once on reload. After upgrading to build 7,
+  the connection and both replies survived a restart. A new session opened the
+  workspace directly and **Connect my iPhone** opened Remote Access.
+- With the Tailscale network extension awaiting macOS approval, build 6 showed a
+  generic timeout after 10.11 seconds. On the same Mac, build 7 showed the Network
+  Extensions instructions in 112 ms. The retry button remained available and remote
+  access stayed off. All 124 Rust tests, formatting and Clippy passed. This check
+  covered the approval prompt in Open Harness. Live phone pairing was still pending.
+- Installed Mac build 6 with an Apple Development signature. The previous ad hoc build
+  and its Keychain workspace were preserved. The new workspace used macOS Keychain
+  and the same default Codex profile except for its generated ID. The previous workspace
+  had no runs, connected plan or saved credentials. After launching from Applications,
+  the installed coordinator passed its health check and reported the engine and Codex ready.
+- The personal installer reinstalled Open Harness 1.1 build 3 on the USB-connected
+  iPhone 13 running iOS 26.5. Device inventory and the running process confirmed launch.
+  The build's signing profile matched the app and phone. Its web files matched the checkout.
+- Three Xcode UI tests on the iPhone 13 simulator passed. The tests exercised manual
+  invitation validation, HTTPS failure and retry, both landscape orientations, portrait
+  and relaunch. All 123 Rust tests, formatting, Clippy, 96 Objective-C client checks,
+  eight installer tests, three WebKit layouts and the desktop handoff checks passed.
+- Using the installed coordinator in a separate test workspace, local Qwen3 4B returned
+  the same project name on both turns. The second turn appeared automatically in the
+  first conversation. Revocation removed access and the helper left no active test grant.
+  This used WebKit and a test transport. The results cover local inference and handoff
+  independently of ChatGPT authorization and Tailscale pairing.
+
+## Native iPhone installation and recovery — December 14, 2026
+
+- Xcode 26.6 signed Open Harness 1.1 build 3 with a Personal Team. The installer
+  matched the attached iPhone 13 running iOS 26.5. The signed entitlements, team,
+  app identifier and device matched the provisioning profile. iOS reported
+  Untrusted Developer on first launch. After trust was confirmed, the app opened
+  from Spotlight in iPhone Mirroring. The installer now explains this case.
+  All eight installer tests passed.
+- On the physical phone, manual pairing rejected whitespace and malformed input.
+  A failed loopback HTTPS request kept the address, cleared the dummy token and
+  allowed cancellation. The app switcher hid the form.
+- A temporary native build used an isolated Keychain entry and a USB test transport
+  in place of Tailscale HTTPS. Both pending and confirmed identities survived cold
+  launches. The phone kept an offline draft. Dropping the first delivery response
+  and retrying reused the receipt and returned the same run. Four runs reached
+  the local model in one conversation. Each follow-up included the previous turns.
+  The model answered 11 for “Add 3” after 15 and 18 for “15+3”.
+- Focusing Reply could clip the header and hide the bottom of Send reply. The web
+  view now follows the keyboard layout guide and the conversation scrolls when its
+  available height changes. Retesting through Mirroring kept both controls visible
+  and sent a reply on one tap. The new WebKit regression failed before the scroll
+  fix and passed on all three layouts afterward.
+- All three native test pairings were revoked. Forget desktop cleared the last
+  identity across a restart. After the USB helper stopped, the regular build was
+  installed again and launched. Its bundled web files matched the checkout.
+  The live Mac workspace remained unpaired. Camera scanning and real Tailscale
+  HTTPS pairing were outside this test.
+
+## Mac and iPhone recovery — December 12–14, 2026
+
+- In Safari on an iPhone 13 running iOS 26.5, iPhone Mirroring and a temporary USB test
+  connection exercised an isolated Mac workspace. Simulated disconnects preserved new
+  requests and replies. Restoring the connection and submitting once produced a single
+  conversation with two completed runs. All eight temporary USB pairings were revoked.
+- A later Mirroring session exercised 15 more runs in three isolated conversations.
+  In long threads the phone now shows the sent question and incoming answer, preserves
+  the reading position when scrolled up and opens the selected turn from Activity.
+  Reopening a run that streamed progress before its final answer showed the answer once.
+  WebKit reproduced both display failures before the fixes and passed on all three layouts.
+- The coordinator now serializes each prior question before its answer. An integration
+  test inspected the dispatched request with quoted multiline text. Dispatches from
+  the revised coordinator also preserved order on the physical phone test. Local
+  Qwen3 4B correctly associated Rome with Italy on a full follow-up question, but
+  still gave incorrect answers to short arithmetic follow-ups.
+- Local Mac build 5 started in the isolated test workspace. It could not read the
+  existing desktop workspace's macOS Keychain entry. The original build 4 was restored
+  and verified against the same workspace and container engine. The coordinator change
+  remains in source and the test build. No credential store was migrated.
+- The Mac Catalyst build rejected an invalid manual invitation without camera access and
+  preserved the HTTPS address after a failed connection. The iPhone client passed 96
+  Objective-C checks with test storage and transport. WebKit recovery passed on iPhone 13
+  portrait and landscape and iPhone SE layouts. Desktop handoff and revocation passed.
+- On macOS 26.4.1, all 123 Rust workspace tests, formatting and Clippy passed. The physical
+  iPhone validated USB trust. The Safari and Catalyst results cover separate client paths.
+- Xcode 26.6 built the unsigned arm64 device target and the iOS 26.5 simulator target with
+  the full asset catalog. The personal IPA passed archive and local signature checks.
+  Before setup was complete, the USB check reported both disabled Developer Mode and
+  a missing Xcode team together. It did not start provisioning or installation.
+- On an iPhone 13 simulator, Open Harness launched and reopened after an update. Pair
+  stayed disabled for blank input and the client rejected an invalid invitation. Declining
+  camera access left manual pairing available. A failed HTTPS connection preserved the
+  address and cleared the token. All three Connect actions fit in portrait and both
+  landscape orientations after the layout fix.
+- An isolated Xcode test app exercised the production PairedPhone class against the
+  iOS 26.5 simulator Keychain with an in-memory network fixture. Ten checks across
+  four separate launches verified the pending identity, persisted request ID,
+  acknowledgement and removal. The fixture was removed. The regular
+  simulator target also rejected a synthetic non-HTTPS invitation, reopened an
+  empty pairing field in landscape and cleared the error after cancellation.
+
 ## Harness isolation fixes — November 14, 2026
 
 - OpenCode 1.2.27 (`open-harness-opencode:1.2.27-acp1-cb81668f3869`, `--network none`) was given an

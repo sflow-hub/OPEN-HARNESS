@@ -50,17 +50,29 @@ async fn start_engine() -> anyhow::Result<()> {
     if mock_mode() {
         return Ok(());
     }
-    let (cmd, args) =
-        if cfg!(target_os = "macos") && std::path::Path::new("/Applications/Docker.app").is_dir() {
-            ("/usr/bin/open", vec!["-a", "/Applications/Docker.app"])
-        } else if cfg!(target_os = "macos") {
-            ("docker", vec!["desktop", "start"])
-        } else {
-            (
-                "systemctl",
-                vec!["--user", "--no-ask-password", "start", "docker.service"],
-            )
-        };
+    let (cmd, args) = if cfg!(target_os = "macos")
+        && std::env::var("OPEN_HARNESS_MANAGED_ENGINE").as_deref() == Ok("colima")
+    {
+        (
+            "colima",
+            vec![
+                "start",
+                "open-harness",
+                "--activate=false",
+                "--ssh-config=false",
+            ],
+        )
+    } else if cfg!(target_os = "macos") && std::path::Path::new("/Applications/Docker.app").is_dir()
+    {
+        ("/usr/bin/open", vec!["-a", "/Applications/Docker.app"])
+    } else if cfg!(target_os = "macos") {
+        ("docker", vec!["desktop", "start"])
+    } else {
+        (
+            "systemctl",
+            vec!["--user", "--no-ask-password", "start", "docker.service"],
+        )
+    };
     let status = tokio::time::timeout(
         Duration::from_secs(90),
         tokio::process::Command::new(cmd)

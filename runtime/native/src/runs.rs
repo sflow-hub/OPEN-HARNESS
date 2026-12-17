@@ -469,6 +469,13 @@ pub fn pump(app: &App) -> Result<()> {
             }
             if !prior.is_empty() {
                 // Older workers and pre-upgrade threads can recover their visible dialogue.
+                // Struct serialization keeps the question before its answer in the text seen by the model.
+                #[derive(serde::Serialize)]
+                struct Exchange<'a> {
+                    user: String,
+                    assistant: String,
+                    state: &'a Value,
+                }
                 let mut history = Vec::new();
                 let mut bytes = 0;
                 for turn in prior.iter().rev() {
@@ -481,7 +488,11 @@ pub fn pump(app: &App) -> Result<()> {
                         }
                         excerpt
                     };
-                    let pair = json!({"user":excerpt(&turn["prompt"]),"assistant":excerpt(&turn["result"]),"state":turn["state"]}).to_string();
+                    let pair = serde_json::to_string(&Exchange {
+                        user: excerpt(&turn["prompt"]),
+                        assistant: excerpt(&turn["result"]),
+                        state: &turn["state"],
+                    })?;
                     if !history.is_empty() && bytes + pair.len() > 128_000 {
                         break;
                     }

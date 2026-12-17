@@ -57,6 +57,7 @@ pub fn enabled(app: &App) -> bool {
 }
 
 fn purge(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM phone_peers WHERE state='pending' AND peer IN (SELECT peer FROM phone_access WHERE nearby=1) AND NOT EXISTS(SELECT 1 FROM nearby_settings WHERE enabled AND expires>unixepoch())", [])?;
     db.execute(
         "DELETE FROM phone_invitations WHERE expires_at<=?",
         [stamp(0)],
@@ -99,7 +100,7 @@ pub fn set_enabled(app: &App, on: bool) -> Result<(), ApiError> {
         )?;
         if !on {
             tx.execute("DELETE FROM phone_invitations", [])?;
-            tx.execute("DELETE FROM phone_peers WHERE state='pending'", [])?;
+            tx.execute("DELETE FROM phone_peers WHERE state='pending' AND peer NOT IN (SELECT peer FROM phone_access WHERE nearby=1)", [])?;
         }
         tx.commit()?;
     }
@@ -133,7 +134,7 @@ pub fn overview(app: &App) -> Result<Value, ApiError> {
     purge(&tx)?;
     let phones = rows(
         &tx,
-        "SELECT peer,name,state,created_at AS createdAt,confirmed_at AS confirmedAt,revoked_at AS revokedAt FROM phone_peers ORDER BY created_at DESC",
+        "SELECT p.peer,p.name,p.state,p.created_at AS createdAt,p.confirmed_at AS confirmedAt,p.revoked_at AS revokedAt, IFNULL(a.nearby,0) AS nearby,IFNULL(a.approvals,1) AS approvals,a.comparison FROM phone_peers p LEFT JOIN phone_access a USING(peer) ORDER BY p.created_at DESC",
         &[],
     )?;
     let invitation: bool =
@@ -146,14 +147,38 @@ pub fn overview(app: &App) -> Result<Value, ApiError> {
 }
 
 /// The local operator confirms the pending phone whose fingerprint matches the one it shows.
-pub fn confirm(app: &App, peer: &str) -> Result<(), ApiError> {
+pub fn confirm(app: &App, peer: &str, comparison: &str) -> Result<(), ApiError> {
     if !valid_peer(peer) {
         return Err(ApiError::bad("Invalid phone fingerprint."));
     }
     let db = app.lock();
     let tx = db.unchecked_transaction()?;
     purge(&tx)?;
-    if !setting(&tx)? {
+    let local = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM phone_access WHERE peer=? AND nearby=1)",
+        [peer],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if local {
+        if tx.execute(
+            "UPDATE nearby_settings SET expires=0 WHERE enabled AND expires>unixepoch()",
+            [],
+        )? != 1
+        {
+            return Err(ApiError::conflict(
+                "Pairing expired. Choose Add iPhone to try again.",
+            ));
+        }
+        if tx.execute(
+            "UPDATE phone_access SET comparison=NULL WHERE peer=? AND comparison=? AND nearby",
+            [peer, comparison],
+        )? != 1
+        {
+            return Err(ApiError::conflict(
+                "The pairing number changed. Compare both screens again.",
+            ));
+        }
+    } else if !setting(&tx)? {
         return Err(ApiError::conflict("Remote access is off."));
     }
     let stamp = now();
@@ -184,6 +209,13 @@ pub fn revoke(app: &App, peer: &str) -> Result<(), ApiError> {
         {
             return Err(ApiError::missing("That phone is not paired."));
         }
+        if tx.execute(
+            "UPDATE phone_access SET comparison=NULL WHERE peer=? AND comparison IS NOT NULL",
+            [peer],
+        )? > 0
+        {
+            tx.execute("UPDATE nearby_settings SET expires=0", [])?;
+        }
         tx.commit()?;
     }
     Ok(())
@@ -210,10 +242,27 @@ pub fn dispatch(app: &App, peer: &str, req: &Value) -> Result<Value, ApiError> {
         return Err(forbidden("Remote access is turned off on the desktop."));
     }
     let state = peer_state(&tx, peer)?;
+    let access = tx
+        .query_row(
+            "SELECT nearby,approvals FROM phone_access WHERE peer=?",
+            [peer],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    if access.is_some_and(|a| a.0) {
+        return Err(forbidden("Use the original phone connection."));
+    }
+    if action == "approval" && access.is_some_and(|a| !a.1) {
+        return Err(forbidden("Review this request on the Mac."));
+    }
     let out = match action {
         "session" => {
             let name = state.as_ref().map(|s| s.0.as_str()).unwrap_or("unknown");
-            json!({"state":name,"connected":name == "paired"})
+            let mut reply = json!({"state":name,"connected":name == "paired"});
+            if name == "paired" && access.is_some_and(|a| !a.1) {
+                reply["approvals"] = false.into()
+            }
+            reply
         }
         "pair" => pair(&tx, peer, obj, state)?,
         _ => {
@@ -312,7 +361,7 @@ fn pair(
     Ok(json!({"state":"pending","connected":false}))
 }
 
-fn paired(
+pub(super) fn paired(
     tx: &Connection,
     peer: &str,
     action: &str,
@@ -530,7 +579,7 @@ fn project_run(db: &Connection, run: &Value, field: usize) -> Result<Value, ApiE
             |r| r.get::<_, bool>(0),
         )?;
     Ok(json!({
-        "id":cut(&run["id"], 256),"agent_id":cut(&run["agent_id"], 256),
+        "id":cut(&run["id"], 256),"conversation_id":cut(&run["conversation_id"],256),"agent_id":cut(&run["agent_id"], 256),
         "prompt":cut(&run["prompt"], field),"state":run["state"],
         "result":cut(&run["result"], field),"error":cut(&run["error"], field),
         "created_at":run["created_at"],"updated_at":run["updated_at"],
@@ -678,7 +727,7 @@ mod tests {
             json!({"action":"pair","invite":invite,"name":"Test phone"}),
         )
         .unwrap();
-        confirm(app, peer).unwrap();
+        confirm(app, peer, "").unwrap();
     }
     fn running_run(app: &App, id: &str, harness: &str) {
         let db = app.lock();
@@ -805,10 +854,10 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            confirm(&app, "nothex").unwrap_err().status,
+            confirm(&app, "nothex", "").unwrap_err().status,
             StatusCode::BAD_REQUEST
         );
-        confirm(&app, A).unwrap();
+        confirm(&app, A, "").unwrap();
         assert_eq!(
             call(&app, A, json!({"action":"session"})).unwrap(),
             json!({"state":"paired","connected":true})
@@ -860,7 +909,10 @@ mod tests {
             status(call(&app, c, json!({"action":"session"}))),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(confirm(&app, c).unwrap_err().status, StatusCode::CONFLICT);
+        assert_eq!(
+            confirm(&app, c, "").unwrap_err().status,
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             status(call(&app, A, json!({"action":"pair","invite":outstanding}))),
             StatusCode::FORBIDDEN
@@ -876,7 +928,10 @@ mod tests {
         );
         call(&app, B, json!({"action":"runs"})).unwrap();
         // A confirmed phone cannot be re-confirmed; a stale request cannot be confirmed.
-        assert_eq!(confirm(&app, B).unwrap_err().status, StatusCode::CONFLICT);
+        assert_eq!(
+            confirm(&app, B, "").unwrap_err().status,
+            StatusCode::CONFLICT
+        );
     }
 
     #[test]
@@ -933,6 +988,7 @@ mod tests {
                 "agent_id",
                 "canDecide",
                 "canSteer",
+                "conversation_id",
                 "created_at",
                 "error",
                 "id",

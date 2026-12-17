@@ -94,3 +94,14 @@ CREATE TABLE IF NOT EXISTS phone_receipts (
   peer TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL, body_digest TEXT NOT NULL,
   response_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(peer, request_id)
 );
+
+-- Local device discovery and the optional encrypted relay are separate from Tailscale Serve.
+CREATE TABLE IF NOT EXISTS nearby_settings (
+ id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+ expires INTEGER NOT NULL DEFAULT 0, relay INTEGER NOT NULL DEFAULT 0,
+ handoff TEXT, service TEXT, problem TEXT
+);
+CREATE TABLE IF NOT EXISTS phone_access (
+ peer TEXT PRIMARY KEY REFERENCES phone_peers(peer) ON DELETE CASCADE,
+ nearby INTEGER NOT NULL, approvals INTEGER NOT NULL DEFAULT 0, comparison TEXT, handoff TEXT
+);

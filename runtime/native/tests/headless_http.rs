@@ -1354,7 +1354,7 @@ async fn desktop_setup_resumes_the_same_agent_and_test_conversation() -> Result<
     let setup_url = format!("{}/ui/setup", service.url);
     let setup = || browser.get(&setup_url).header("Cookie", &cookie);
     let html = setup().send().await?.text().await?;
-    assert!(html.contains("Create assistant"), "{html}");
+    assert!(html.contains("Continue with ChatGPT"), "{html}");
     let csrf = html
         .split_once("name=\"csrf\" value=\"")
         .context("CSRF field")?
@@ -1438,6 +1438,12 @@ async fn desktop_setup_resumes_the_same_agent_and_test_conversation() -> Result<
         );
         db.query_row("SELECT agent_id FROM desktop_setup", [], |r| r.get(0))?
     };
+    let ready = browser
+        .get(format!("{}/?setup=auto", service.url))
+        .header("Cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(ready.headers()["location"], "/ui/jobs");
     let (first, retry) = tokio::try_join!(step("test").send(), step("test").send())?;
     for response in [first, retry] {
         assert_eq!(response.headers()["location"], "/ui/setup");
@@ -1458,7 +1464,7 @@ async fn desktop_setup_resumes_the_same_agent_and_test_conversation() -> Result<
         .header("Cookie", &cookie)
         .send()
         .await?;
-    assert_eq!(reopened.headers()["location"], "/ui/agents");
+    assert_eq!(reopened.headers()["location"], "/ui/jobs");
     let html = browser
         .get(format!("{}/ui/setup", service.url))
         .header("Cookie", cookie)
@@ -1480,7 +1486,7 @@ async fn replies_share_history_and_reject_a_stale_device() -> Result<()> {
     let phone = client()?;
     add_agents(&service, &desktop).await?;
     let agent = HARNESSES[0].0;
-    let first = submit(&service, &desktop, agent, "First turn").await?;
+    let first = submit(&service, &desktop, agent, "First \"turn\"\nMore context").await?;
     let original = wait_state(&service, &desktop, &first, "completed").await?;
     let reply = json!({"agentId":agent,"prompt":"Second turn","replyToRunId":first});
     let second = checked(
@@ -1502,6 +1508,24 @@ async fn replies_share_history_and_reject_a_stale_device() -> Result<()> {
     let key = field(&second, "id")?;
     wait_state(&service, &phone, key, "completed").await?;
     service.stop().await?;
+    let db = rusqlite::Connection::open_with_flags(
+        service.state.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let prompt: String = db.query_row(
+        "SELECT json_extract(c.payload_json,'$.prompt') FROM runner_commands c JOIN native_run_bindings b ON b.command_id=c.id WHERE b.run_id=?",
+        [key], |row| row.get(0),
+    )?;
+    drop(db);
+    let turn = prompt.lines().nth(1).context("Missing previous turn")?;
+    assert!(
+        turn.starts_with(r#"{"user":"#),
+        "History must put the question first"
+    );
+    let pair: Value = serde_json::from_str(turn)?;
+    assert_eq!(pair["user"], original["prompt"]);
+    assert_eq!(pair["assistant"], original["result"]);
+    assert!(prompt.ends_with("Current user message:\nSecond turn"));
     service.open().await?;
     let snapshot = checked(service.operator(
         &desktop,

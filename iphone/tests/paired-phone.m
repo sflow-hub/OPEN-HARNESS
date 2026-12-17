@@ -8,7 +8,8 @@ static NSString *desktop, *invite;
 static NSString *state = @"unknown";
 static BOOL ambiguous = NO, reject = NO, keyLocked = NO;
 static int checks;
-static BOOL capacity = NO;
+static BOOL capacity = NO, relay = NO, testingCellular = NO;
+static NSString *relayURL=@"https://usw1-1.relay.n0.iroh-canary.iroh.link./";
 static void check(BOOL ok, NSString *where) {
     checks++;
     if (!ok) {
@@ -58,9 +59,10 @@ typedef struct OHPhone {
     int x;
 } OHPhone;
 static OHPhone fixture;
-OHPhone *oh_phone_new(const uint8_t *seed, const char *target) {
+OHPhone *oh_phone_new(const uint8_t *seed, const char *target, BOOL cellular) {
     check(seed && seed[0] == 0x42 && [desktop isEqual:[NSString stringWithUTF8String:target]],
           @"stored seed and intended desktop used");
+    testingCellular=cellular;
     return &fixture;
 }
 char *oh_phone_id(const OHPhone *phone) {
@@ -77,12 +79,18 @@ char *oh_phone_call(const OHPhone *phone, const char *s) {
         return NULL;
     NSString *a = req[@"action"];
     NSDictionary *v;
+    if ([a isEqual:@"nearbyPair"]) {
+        state=@"pending";
+        return strdup("{\"ok\":true,\"value\":{\"state\":\"pending\"},\"comparison\":\"0001 2345\"}");
+    }
     if ([a isEqual:@"pair"]) {
         check([req[@"invite"] isEqual:invite], @"same single-use invitation");
         state = @"pending";
     }
     if ([a isEqual:@"session"] || [a isEqual:@"pair"])
-        v = @{@"state" : state, @"connected" : @([state isEqual:@"paired"])};
+        v = @{@"state" : state, @"connected" : @([state isEqual:@"paired"]),
+              @"away":@(relay),@"relay":relay?relayURL:NSNull.null,
+              @"approvals": [desktop hasPrefix:@"nearby|"] ? @NO : @YES};
     else
         v = @{@"id" : @"run-fixture", @"pending" : @YES, @"ok" : @YES};
     NSDictionary *frame = reject
@@ -90,7 +98,7 @@ char *oh_phone_call(const OHPhone *phone, const char *s) {
                                   @"status" : @409,
                                   @"error" : @"Scoped fixture conflict."}
                               : @{@"ok" : @YES,
-                                  @"value" : v};
+                                  @"value" : v, @"route":testingCellular?@"cellular":@"direct"};
     NSData *response = [NSJSONSerialization dataWithJSONObject:frame options:0 error:NULL];
     return strdup([[[NSString alloc] initWithData:response encoding:NSUTF8StringEncoding] UTF8String]);
 }
@@ -229,6 +237,54 @@ int main(void) {
             nil);
         check(!p.remembered && !store && ![PairedPhone new].remembered,
               @"Forget clears restored device grant and outstanding UUIDs");
+        desktop=@"nearby|b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000b00b1000|192.168.2.3:3100";
+        NSDictionary *device=@{@"desktop":desktop,@"name":@"Test Mac"};
+        status=invoke(^(OHReply reply){[p nearby:device reply:reply];},nil);
+        check([status[@"comparison"] isEqual:@"0001 2345"] && ![status[@"connected"] boolValue],@"comparison stays local");
+        call(p,@{@"action":@"cancelPairing"},nil);
+        check(!store && !p.remembered,@"cancel clears unconfirmed identity");
+        invoke(^(OHReply reply){[p nearby:device reply:reply];},nil);
+        state=@"paired";
+        status=session(p);
+        check([status[@"nearby"] boolValue] && status[@"approvals"]==(__bridge id)kCFBooleanFalse, @"chat-only boolean survives WebKit bridge");
+        check(!saved()[@"comparison"] && !status[@"seed"],@"number removed and key protected");
+        NSDictionary *draft=@{@"key":@"new-assistant",@"text":@"Private text"};
+        NSUInteger before=requests.count;
+        call(p,@{@"action":@"draft",@"value":draft},nil);
+        check(requests.count==before,@"draft never sent to Mac");
+        p=[PairedPhone new];
+        check([session(p)[@"draft"] isEqual:draft],@"cold reopen restores draft");
+        NSDictionary *startTest=@{@"action":@"cellularTest",@"enabled":@YES};
+        call(p,startTest,@"unsupported");
+        relay=YES;
+        status=session(p);
+        check([status[@"relayAvailable"] boolValue] && ![status[@"useRelay"] boolValue],@"Mac cannot opt in phone");
+        call(p,startTest,@"unsupported");
+        call(p,@{@"action":@"relay",@"enabled":@YES},nil);
+        NSString *local=desktop;
+        desktop=[desktop stringByAppendingFormat:@"|%@",relayURL];
+        check([session(p)[@"useRelay"] boolValue] && !testingCellular,@"automatic relay enabled");
+        call(p,startTest,nil);
+        status=session(p);
+        check([status[@"cellularTest"] boolValue] && [status[@"route"] isEqual:@"cellular"],@"test uses separate transport");
+        check(!saved()[@"cellularTest"] && [status[@"draft"] isEqual:draft],@"temporary cellular selection keeps draft");
+        p=[PairedPhone new];
+        status=session(p);
+        check(![status[@"cellularTest"] boolValue] && [status[@"useRelay"] boolValue] && !testingCellular,@"cold reopen uses automatic routing");
+        call(p,startTest,nil);
+        ambiguous=YES;
+        status=session(p);
+        check([status[@"state"] isEqual:@"offline"] && [status[@"cellularTest"] boolValue] && ![status[@"route"] length],@"unverified test stays offline");
+        call(p,@{@"action":@"cellularTest",@"enabled":@NO},nil);
+        ambiguous=NO;
+        check([session(p)[@"connected"] boolValue] && !testingCellular,@"end test restores automatic connection");
+        relay=NO;
+        status=session(p);
+        check(![status[@"useRelay"] boolValue] && !saved()[@"relay"],@"Mac disabling remote access clears relay");
+        desktop=local;
+        state=@"revoked";
+        status=session(p);
+        check([status[@"state"] isEqual:@"revoked"] && !status[@"draft"] && !p.remembered && !store,@"revocation clears identity and drafts");
         printf("PASS %d checks of real Objective-C paired client, including Keychain persistence, protected "
                "storage, cold reopen, ambiguous create/steer/approval replay, and forget. Keychain/C wire were "
                "fixtures.\n",

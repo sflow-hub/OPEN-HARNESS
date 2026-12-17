@@ -1,6 +1,7 @@
 mod cli;
 mod dashboard;
 mod machines;
+mod nearby;
 mod phone;
 mod phone_https;
 mod profiles;

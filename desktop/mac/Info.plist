@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+  <key>NSBonjourServices</key><array><string>_ohchat._udp</string></array><key>NSLocalNetworkUsageDescription</key><string>Let your iPhone find this Mac when you choose to pair.</string>
 <key>CFBundleName</key><string>Open Harness</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>open-harness-desktop</string>

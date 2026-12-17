@@ -51,6 +51,7 @@ async function main() {
     desktop = await browser.newPage();
     await desktop.goto(base + "/?setup=auto");
     assert.equal(new URL(desktop.url()).pathname, "/ui/setup");
+    await desktop.locator("textarea[data-first]").fill("Desktop handoff test");
 
     // Inject only the external readiness and invitation preconditions in this disposable database.
     const invite = randomBytes(32).toString("hex");
@@ -73,8 +74,10 @@ async function main() {
     }, body: JSON.stringify({id:"scout",name:"Scout",harness:"codex"})});
     assert.ok(created.ok);
     await desktop.goto(base + "/ui/jobs");
-    await desktop.getByLabel("Prompt", {exact:true}).fill("Desktop handoff test");
-    await desktop.getByRole("button", {name:"Run",exact:true}).click();
+    assert.equal(await desktop.getByLabel("New chat", {exact:true}).inputValue(),"Desktop handoff test");
+    assert.equal(await desktop.locator(".chats a").count(),0);
+    console.log("Passed setup draft recovery without automatic submission.");
+    await desktop.getByRole("button", {name:"Send",exact:true}).click();
     await desktop.locator("article").getByText("Codex mock completed the task.", {exact:true}).waitFor({ timeout: 14000 });
 
     const mobile = await browser.newPage(devices["iPhone 13"]);
@@ -93,13 +96,64 @@ async function main() {
     await mobile.locator('form[data-form="continue"] textarea').fill("Phone reply test");
     assert.equal(await mobile.getByText("Desktop handoff test",{exact:true}).count(),1);
     assert.equal(await mobile.getByText("Codex mock completed the task.",{exact:true}).count(),1);
+    const historyTab = await browser.newPage();
+    await historyTab.goto(base + "/");
+    await historyTab.goto(base + "/ui/jobs");
+    await historyTab.getByLabel("New chat", {exact:true}).fill("A draft on the Mac");
+    const original = await historyTab.locator(".chats a").first().getAttribute("href");
     await mobile.getByRole("button",{name:"Send reply",exact:true}).click();
     await mobile.locator(".hr-timeline").getByText("Phone reply test",{exact:true}).waitFor({ timeout: 14000 });
     await desktop.locator("article").getByText("Phone reply test",{exact:true}).waitFor({ timeout: 14000 });
     assert.equal(await desktop.locator("article").count(),2);
 
+    await historyTab.waitForFunction(old => document.querySelector(".chats a")?.getAttribute("href") !== old, original, {timeout:9000});
+    assert.equal(await historyTab.locator(".chats a").count(),1);
+    assert.equal(await historyTab.getByLabel("New chat", {exact:true}).inputValue(),"A draft on the Mac");
+    await historyTab.close();
+    console.log("Passed automatic chat-list refresh without losing an independent draft.");
+    // New chat never carries over fields from Stop or a previous conversation.
+    await desktop.getByRole("button", {name:"Send reply", exact:true}).waitFor({timeout:14000});
+    await desktop.getByRole("link", {name:"New chat", exact:true}).click();
+    const draft = desktop.getByLabel("New chat", {exact:true});
+    const submit = desktop.locator('form[action="/ui/jobs/submit"]').filter({has:draft});
+    assert.equal(await submit.locator('input[name="csrf"]').count(), 1);
+    assert.equal(await submit.locator('input[name="runId"], input[name="replyToRunId"]').count(), 0);
+    const next = "Independent job after phone reply";
+    await draft.fill(next);
+    const [files] = await Promise.all([
+      desktop.context().waitForEvent("page", {timeout:8000}),
+      desktop.getByRole("link", {name:"Upload shared files"}).click()
+    ]);
+    await files.locator("form#upload").waitFor({timeout:8000});
+    assert.equal(new URL(files.url()).hash, "#upload");
+    await files.close();
+    assert.equal(await draft.inputValue(), next);
+    await desktop.getByRole("button", {name:"Send",exact:true}).click();
+    await desktop.locator("article").getByText(next, {exact:true}).waitFor({timeout:14000});
+    assert.equal(await desktop.locator("article").count(), 1);
+    console.log("Passed upload draft preservation and a separate Run from an open conversation.");
+
+    // The Mac shell blocks local pop-ups and injects this script at document start.
+    await desktop.addInitScript({path:resolve("desktop/mac/src/shared-upload.js")});
+    await desktop.goto(base + "/ui/jobs");
+    await draft.fill("Keep this draft while I upload");
+    await desktop.getByRole("link", {name:"Upload shared files"}).click();
+    const dialog = desktop.getByRole("dialog", {name:"Upload shared files"});
+    const input = dialog.locator('input[type="file"]');
+    const file = {name:"example.txt", mimeType:"text/plain", buffer:Buffer.from("example")};
+    await input.setInputFiles(file, {timeout:7000});
+    await dialog.getByRole("button", {name:"Upload files"}).click();
+    await dialog.getByText("Uploaded example.txt.", {exact:true}).waitFor({timeout:7000});
+    await input.setInputFiles(file);
+    await dialog.getByRole("button", {name:"Upload files"}).click();
+    await dialog.getByText(/already exists/).waitFor({timeout:7000});
+    await dialog.getByRole("button", {name:"Close"}).click();
+    assert.equal(await draft.inputValue(), "Keep this draft while I upload");
+    assert.equal(desktop.context().pages().length, 1);
+    console.log("Passed Mac upload, duplicate rejection and draft preservation without a pop-up.");
+
     await desktop.goto(base + "/ui/phone");
-    await desktop.getByRole("button",{name:"Revoke",exact:true}).click();
+    await desktop.getByRole("button",{name:"Remove device",exact:true}).click();
     assert.equal((await phoneCall({action:"agents"})).status,403);
     console.log("Passed fresh desktop entry, pending/confirmed/revoked phone, single-copy transcript, phone reply and automatic desktop handoff.");
   } catch (e) {

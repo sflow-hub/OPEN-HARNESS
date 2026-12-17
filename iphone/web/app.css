@@ -685,6 +685,7 @@ body {
 #harness-remote .hr-timeline p {
   font-size: 14px;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 #harness-remote .hr-form {
@@ -756,6 +757,7 @@ body {
 
 #harness-remote .hr-facts dt {
   color: var(--muted-ink);
+  overflow-wrap: anywhere;
 }
 
 #harness-remote .hr-facts dd {
@@ -780,6 +782,23 @@ body {
   color: var(--hr-error-ink);
 }
 
+#harness-remote [data-messages]:empty {
+  display: none;
+}
+
+#harness-remote .hr-banner.hr-retry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+#harness-remote .hr-retry .hr-btn {
+  flex: none;
+  margin-left: auto;
+}
+
 #harness-remote .hr-empty {
   margin-top: 18px;
   padding: 22px 16px;
@@ -796,6 +815,11 @@ body {
   gap: 18px;
   padding-top: 28px;
   text-align: center;
+}
+
+#harness-remote .hr-fingerprint {
+  display: block;
+  overflow-wrap: anywhere;
 }
 
 #harness-remote .hr-connect-mark {
@@ -837,6 +861,46 @@ body {
   max-width: 280px;
 }
 
+#harness-remote .hr-connect-actions {
+  display: grid;
+  gap: inherit;
+}
+
+@media (max-height: 600px) {
+  #harness-remote .hr-connect {
+    padding-top: 0;
+    gap: 12px;
+  }
+
+  #harness-remote .hr-connect-mark {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 480px) {
+  #harness-remote .hr-main:has(.hr-connect-actions) {
+    display: flex;
+    flex-direction: column;
+    padding-block: 12px;
+  }
+
+  #harness-remote .hr-connect:has(.hr-connect-actions) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 24px;
+    margin-block: auto;
+  }
+
+  #harness-remote .hr-connect h1 {
+    align-self: end;
+  }
+
+  #harness-remote .hr-connect-actions {
+    grid-area: 1 / 2 / 3;
+    align-self: center;
+    gap: 12px;
+  }
+}
+
 #harness-remote .hr-sr {
   position: absolute;
   width: 1px;
@@ -868,4 +932,33 @@ body {
   #harness-remote .hr-hero-title {
     font-size: 25px;
   }
+}
+
+#harness-remote.hr-modern details { margin: 16px 0; }
+#harness-remote.hr-modern summary { color: var(--muted-ink); font-size: 1rem; padding: 14px 0; cursor: pointer; }
+#harness-remote.hr-modern details .hr-btn { width: 100%; margin: 5px 0; }
+#harness-remote.hr-modern .hr-connect .hr-code { font: 600 2.1rem ui-monospace, monospace; letter-spacing: .07em; color: var(--hr-focus); }
+#harness-remote.hr-modern .hr-timeline li::before,
+#harness-remote.hr-modern .hr-timeline li::after { display: none; }
+#harness-remote.hr-modern .hr-timeline li { display: flex; padding: 8px 0; }
+#harness-remote.hr-modern .hr-timeline li.hr-me { justify-content: flex-end; }
+#harness-remote.hr-modern .hr-timeline li div { min-width: 0; }
+#harness-remote.hr-modern .hr-timeline li.hr-me div { background: var(--hr-dot-ring); border-radius: 20px 20px 4px 20px; max-width: 88%; padding: 12px 15px; }
+#harness-remote.hr-modern .hr-timeline p { font-size: 1rem; line-height: 1.55; }
+#harness-remote.hr-modern .hr-progress { display: flex; align-items: center; gap: 10px; padding: 10px 0; font-size: .94rem; color: var(--muted-ink); }
+#harness-remote.hr-modern .hr-off .hr-progress { display: none; }
+#harness-remote.hr-modern .hr-form textarea { font-size: 1rem; min-height: 72px; }
+#harness-remote.hr-modern .hr-form .hr-btn { min-height: 46px; width: 100%; }
+#harness-remote.hr-modern .hr-connect h1 { font-size: 2rem; }
+#harness-remote.hr-modern .hr-connect-actions { gap: 5px; }
+#harness-remote.hr-modern .hr-connect-actions details { margin: 0; }
+#harness-remote.hr-modern .hr-device { display:grid; gap:9px; padding:17px; font-size:1rem; margin-top:18px; border:1px solid var(--line); border-radius:16px; background:var(--surface); }
+#harness-remote.hr-modern .hr-device .hr-sub { font-size:.85rem; }
+#harness-remote.hr-modern .hr-device h2 { letter-spacing:-.035em; font-size:1.15rem; }
+#harness-remote.hr-modern .hr-row-copy b { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+#harness-remote.hr-modern .hr-runrow { align-items:flex-start; }
+#harness-remote.hr-modern .hr-between { flex-wrap:wrap; row-gap:8px; }
+#harness-remote.hr-modern .hr-row-copy small { font-size:.85rem; }
+@supports (font: -apple-system-body) {
+  html:has(.hr-modern) { font: -apple-system-body; }
 }

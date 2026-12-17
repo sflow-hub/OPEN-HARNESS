@@ -106,33 +106,36 @@ async fn view_with_draft(
         Ok(v) => (v["runs"].as_array().cloned().unwrap_or_default(), None),
         Err(e) => (vec![], Some(e)),
     };
+    let mut threads = Vec::new();
+    let mut titles = HashMap::new();
+    for run in &runs {
+        let id = run["conversation_id"]
+            .as_str()
+            .unwrap_or_else(|| run["id"].as_str().unwrap_or(""));
+        if titles
+            .insert(id, run["prompt"].as_str().unwrap_or(""))
+            .is_none()
+        {
+            threads.push(run);
+        }
+    }
     let start = page_n.saturating_mul(api::PAGE_SIZE);
     let mut list = String::new();
-    for run in runs.iter().skip(start).take(api::PAGE_SIZE) {
+    for run in threads.iter().skip(start).take(api::PAGE_SIZE) {
         let id = run["id"].as_str().unwrap_or("");
         let agent = run["agent_id"]
             .as_str()
             .or_else(|| run["agentId"].as_str())
             .unwrap_or("");
         let state = run["state"].as_str().unwrap_or("");
-        let prompt = run["prompt"].as_str().unwrap_or("");
+        let prompt = titles[run["conversation_id"].as_str().unwrap_or(id)];
         let prompt = if prompt.chars().count() > 80 {
             format!("{}…", prompt.chars().take(80).collect::<String>())
         } else {
             prompt.to_owned()
         };
-        let meta = format!(
-            "{state} · {id}{}",
-            if prompt.is_empty() {
-                String::new()
-            } else {
-                format!(" · {prompt}")
-            }
-        );
-        let mut actions = format!(
-            r#"<a class="subtle" href="/ui/jobs/{}">Watch</a>"#,
-            html::attr(id)
-        );
+        let meta = format!("{} · {state}", api::agent_name(&agents, agent));
+        let mut actions = String::new();
         if active(state) {
             actions.push_str(&html::post_button(
                 "/ui/jobs/stop",
@@ -142,14 +145,13 @@ async fn view_with_draft(
                 &[("runId", id)],
             ));
         }
-        list.push_str(&html::list_item(
-            &api::agent_name(&agents, agent),
-            &meta,
-            &actions,
-        ));
+        list.push_str(&format!(r#"<li><a href="/ui/jobs/{}"><strong>{}</strong><span class="meta">{}</span></a>{actions}</li>"#,
+            html::attr(id),html::esc(&prompt),html::esc(&meta)));
     }
     if list.is_empty() {
-        list.push_str(r#"<li><div class="muted">No jobs yet.</div></li>"#);
+        list.push_str(
+            r#"<li class="muted">Your conversations on this Mac and iPhone will appear here.</li>"#,
+        );
     }
     let mut pager = String::new();
     if page_n > 0 {
@@ -158,7 +160,7 @@ async fn view_with_draft(
             page_n - 1
         ));
     }
-    if start + api::PAGE_SIZE < runs.len() {
+    if start + api::PAGE_SIZE < threads.len() {
         pager.push_str(&format!(
             r#"<a class="subtle" href="/ui/jobs?page={}">Older</a>"#,
             page_n + 1
@@ -174,26 +176,28 @@ async fn view_with_draft(
     let mut approval = String::new();
     let mut conversation = String::new();
     let mut refresh = None;
-    let mut stop_watch =
-        r#"<button type="button" class="danger" disabled>Stop</button>"#.to_owned();
+    let mut stop_watch = String::new();
+    let mut handoff = String::new();
 
     if let Some(run_id) = watch.filter(|s| api::valid_id(s)) {
-        stop_watch = html::post_button(
-            "/ui/jobs/stop",
-            &session.csrf,
-            "Stop",
-            "danger",
-            &[("runId", run_id)],
-        );
         match api::call(app, Call::RunEvents(run_id, 0), None).await {
             Ok(snapshot) => {
                 let run = &snapshot["run"];
                 let state = run["state"].as_str().unwrap_or("");
                 watch_meta = format!("{} · {state}", run["id"].as_str().unwrap_or(run_id));
                 if let Some(turns) = snapshot["turns"].as_array() {
-                    conversation.push_str("<section><h2>Conversation</h2>");
+                    if cfg!(target_os = "macos") {
+                        handoff = html::post_button(
+                            "/ui/phone/nearby",
+                            &session.csrf,
+                            "Continue on iPhone",
+                            "subtle",
+                            &[("step", "continue"), ("run", run_id)],
+                        );
+                    }
+                    conversation.push_str("<section class=\"thread\"><h2>Conversation</h2>");
                     for turn in turns {
-                        conversation.push_str(&format!("<article><strong>You</strong><pre>{}</pre><strong>Agent</strong><pre>{}</pre></article>",html::esc(turn["prompt"].as_str().unwrap_or("")),html::esc(turn["result"].as_str().unwrap_or_else(||turn["state"].as_str().unwrap_or("")))));
+                        conversation.push_str(&format!("<article><strong>You</strong><pre>{}</pre><strong>Assistant</strong><pre>{}</pre></article>",html::esc(turn["prompt"].as_str().unwrap_or("")),html::esc(turn["result"].as_str().unwrap_or_else(||turn["state"].as_str().unwrap_or("")))));
                     }
                     if let Some(last) = turns.last() {
                         let latest = last["id"].as_str().unwrap_or("");
@@ -203,7 +207,7 @@ async fn view_with_draft(
                                 html::attr(latest)
                             ));
                         } else if !active(state) {
-                            conversation.push_str(&format!(r#"<form method="post" action="/ui/jobs/submit" class="stack">{}<input type="hidden" name="agentId" value="{}"><input type="hidden" name="replyToRunId" value="{}"><label>Reply<textarea name="prompt" required maxlength="20000"></textarea></label><button class="primary">Send reply</button></form>"#,html::csrf_field(&session),html::attr(run["agent_id"].as_str().unwrap_or("")),html::attr(run_id)));
+                            conversation.push_str(&format!(r#"<form method="post" action="/ui/jobs/submit" class="stack">{}<input type="hidden" name="agentId" value="{}"><input type="hidden" name="replyToRunId" value="{}"><label>Reply<textarea name="prompt" required maxlength="20000" placeholder="Continue this conversation…">{}</textarea></label><button class="primary">Send reply</button></form>"#,html::csrf_field(&session),html::attr(run["agent_id"].as_str().unwrap_or("")),html::attr(run_id),html::esc(draft.map_or("",|d|d.prompt.as_str()))));
                         }
                     }
                     conversation.push_str(
@@ -211,7 +215,16 @@ async fn view_with_draft(
                     );
                 }
                 if active(state) {
-                    refresh = Some(2);
+                    stop_watch = html::post_button(
+                        "/ui/jobs/stop",
+                        &session.csrf,
+                        "Stop",
+                        "danger",
+                        &[("runId", run_id)],
+                    );
+                    if draft.is_none() {
+                        refresh = Some(2);
+                    }
                 }
                 for item in snapshot["events"].as_array().into_iter().flatten() {
                     let line = format_event(item);
@@ -219,7 +232,7 @@ async fn view_with_draft(
                         log.push_str(&html::esc(&line));
                         log.push('\n');
                     }
-                    if item["type"] == "approval.request" {
+                    if state == "waiting_approval" && item["type"] == "approval.request" {
                         let approval_id = item["payload"]["approvalId"].as_str().unwrap_or("");
                         let detail = item["payload"]["command"]
                             .as_str()
@@ -277,42 +290,69 @@ async fn view_with_draft(
             true,
         ));
     }
+    let new_chat = if watch.is_some() && !conversation.is_empty() {
+        r#"<a class="primary" href="/ui/jobs">New chat</a>"#.to_owned()
+    } else {
+        String::new()
+    };
+    let compose = if !new_chat.is_empty() && (draft.is_none() || conversation.contains("<textarea"))
+    {
+        String::new()
+    } else if agents.is_empty() && draft.is_none() {
+        r#"<p>Set up your assistant to start your first chat.</p><a class="primary" href="/ui/setup">Set up this Mac</a>"#.to_owned()
+    } else {
+        let reply = draft
+            .and_then(|d| d.reply_to.as_deref())
+            .filter(|s| api::valid_id(s));
+        let target = reply
+            .map(|id| {
+                format!(
+                    r#"<input type="hidden" name="replyToRunId" value="{}">"#,
+                    html::attr(id)
+                )
+            })
+            .unwrap_or_default();
+        let agent = if agents.len() == 1 && draft.is_none() {
+            format!(
+                r#"<input type="hidden" name="agentId" value="{}">"#,
+                html::attr(agents[0]["id"].as_str().unwrap_or(""))
+            )
+        } else {
+            format!(
+                r#"<label>Agent <select name="agentId" required>{agent_options}</select></label>"#
+            )
+        };
+        format!(
+            r#"<form method="post" action="/ui/jobs/submit" class="stack card composer">
+          {csrf}{target}{agent}
+          <label>{label}<textarea name="prompt" data-first rows="3" placeholder="What would you like help with?" required maxlength="20000">{prompt}</textarea></label>
+          <div class="row between"><a class="subtle" href="/ui/files?scope=shared#upload" target="_blank" rel="noopener">Upload shared files</a><button type="submit" class="primary">Send</button></div>
+        </form><script defer src="/assets/setup.js"></script>"#,
+            csrf = html::csrf_field(&session),
+            label = if reply.is_some() { "Reply" } else { "New chat" },
+            prompt = html::esc(draft.map_or("", |d| d.prompt.as_str()))
+        )
+    };
+    let history = if watch.is_none() {
+        format!(
+            r#"<h2>Recent chats</h2><div data-chat-list><ul class="list chats">{list}</ul><div class="row">{pager}</div></div><script defer src="/assets/conversation.js"></script>"#
+        )
+    } else {
+        String::new()
+    };
     let body = format!(
-        r#"
-    <section class="panel">
-      <div class="row between">
-        <h1>Jobs</h1>
-        <div class="row">
-          <a class="subtle" href="{refresh_href}">Refresh</a>
-          {stop_all}
-        </div>
-      </div>
-      <form method="post" action="/ui/jobs/submit" class="stack card">
-        <h2>Submit</h2>
-        {csrf}
-        <label>Agent <select name="agentId" required>{agents}</select></label>
-        <label>Prompt <textarea name="prompt" rows="4" required maxlength="20000">{prompt}</textarea></label>
-        <div class="row">
-          <button type="submit" class="primary">Run</button>
-          <a class="subtle" href="/ui/files?scope=shared#upload" target="_blank" rel="noopener">Upload shared files</a>
-          {stop_watch}
-        </div>
-      </form>
-      {approval}
-      {conversation}
-      <div class="split">
-        <div>
-          <h2>Recent</h2>
-          <ul class="list">{list}</ul>
-          <div class="row">{pager}</div>
-        </div>
-        <div>
-          <h2>Watch <span class="muted">{watch_meta}</span></h2>
-          <pre class="log" aria-live="polite">{log}</pre>
-        </div>
-      </div>
-    </section>"#,
+        r#"<section class="panel chat">
+          <div class="row between">
+            <h1>Chats</h1><div class="row">{stop_watch}{handoff}{new_chat}</div>
+          </div>
+          {approval}{conversation}{compose}{history}
+          <details class="card"><summary>Advanced</summary>
+            <div class="row"><a class="subtle" href="{refresh_href}">Refresh</a>{stop_all}</div>
+            <h2>Activity · {watch_meta}</h2><pre class="log" aria-live="polite">{log}</pre>
+          </details>
+        </section>"#,
         refresh_href = html::attr(&refresh_href),
+        watch_meta = html::esc(&watch_meta),
         stop_all = html::post_button(
             "/ui/jobs/stop-all",
             &session.csrf,
@@ -320,25 +360,63 @@ async fn view_with_draft(
             "danger",
             &[]
         ),
-        csrf = html::csrf_field(&session),
-        agents = agent_options,
-        prompt = html::esc(draft.map_or("", |draft| draft.prompt.as_str())),
-        stop_watch = stop_watch,
-        approval = approval,
-        list = list,
-        pager = pager,
-        watch_meta = html::esc(&watch_meta),
-        log = log,
     );
 
     html::page(Page {
-        title: "Jobs",
+        title: "Chats",
         panel: "jobs",
         status: auth::status_line(app),
         notice: load_err.map(|e| (e, "error".into())).or(notice),
         session,
         body,
         refresh,
+    })
+    .into_response()
+}
+
+pub async fn approvals(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(session) = auth::session_from(&app, &headers) else {
+        return Redirect::to("/").into_response();
+    };
+    let data = match api::call(&app, Call::Runs, None).await {
+        Ok(data) => data,
+        Err(e) => return html::forbidden(&e),
+    };
+    let mut list = String::new();
+    for run in data["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["state"] == "waiting_approval")
+    {
+        let title: String = run["prompt"]
+            .as_str()
+            .unwrap_or("Request")
+            .chars()
+            .take(100)
+            .collect();
+        list.push_str(&html::list_item(
+            &title,
+            "Waiting for your review",
+            &format!(
+                r#"<a class="primary" href="/ui/jobs/{}">Review</a>"#,
+                html::attr(run["id"].as_str().unwrap_or(""))
+            ),
+        ));
+    }
+    if list.is_empty() {
+        list.push_str("<li class=\"muted\">No requests waiting for you.</li>");
+    }
+    html::page(Page {
+        title: "Approvals",
+        panel: "approvals",
+        status: auth::status_line(&app),
+        notice: None,
+        session,
+        body: format!(
+            r#"<section class="panel"><h1>Approvals</h1><ul class="list">{list}</ul></section>"#
+        ),
+        refresh: Some(10),
     })
     .into_response()
 }
@@ -394,7 +472,7 @@ async fn rejected_submission(
         app,
         session.clone(),
         Some((error, "error".into())),
-        None,
+        form.reply_to.as_deref(),
         0,
         Some(form),
     )
@@ -433,7 +511,7 @@ pub async fn submit(
     match result {
         Ok(run) => {
             let id = run["id"].as_str().unwrap_or("");
-            let dest = auth::flash_ok(&format!("/ui/jobs/{id}"), &format!("Job {id} queued."));
+            let dest = format!("/ui/jobs/{id}");
             match auth::set_cookie_header(&app, &session) {
                 Ok(cookie) => html::redirect_with_cookie(&dest, cookie),
                 Err(_) => Redirect::to(&dest).into_response(),

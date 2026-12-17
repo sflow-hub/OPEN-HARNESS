@@ -350,6 +350,7 @@ pub async fn serve(path: &Path, bind: IpAddr, port: u16) -> Result<()> {
             .into_future(),
         );
     }
+    let _nearby = tokio::spawn(crate::nearby::supervise(app.clone()));
     let phone_app = app.clone();
     let phone_listener = tokio::spawn(async move {
         if let Err(e) = crate::phone_https::listen(phone_app).await {

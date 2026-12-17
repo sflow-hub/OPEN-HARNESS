@@ -16,7 +16,7 @@ use model::{Model, Profile};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-pub use vault::control_token;
+pub use vault::{control_token, link_seed};
 
 pub fn init(db: &Connection) -> Result<()> {
     crate::worker_launch::init(db)?;

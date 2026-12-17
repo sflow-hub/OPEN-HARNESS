@@ -1,0 +1,167 @@
+// WebKit UI checks with native replies supplied by a paired-device fixture.
+const assert = require("node:assert/strict");
+const { resolve } = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { webkit, devices } = require("playwright");
+
+async function nearby(browser, device) {
+  const page = await browser.newPage(devices[device]);
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const first = {id:"first",agent_id:"a",conversation_id:"one",state:"completed",prompt:"A test chat",result:"Earlier response\n".repeat(40)};
+  const second = {...first,id:"second",prompt:"Continue",result:"Two"};
+  const turns = [first,second];
+  let releaseCreate, releaseEvents, streaming=false;
+  const delayCreate = new Promise(resolve=>{releaseCreate=resolve;});
+  const delayEvents = new Promise(resolve=>{releaseEvents=resolve;});
+  let state="new", draft={}, handoff="first", opened=0, calls=0;
+  let useRelay=false, cellularTest=false;
+  function session() {
+    return state==="new" ? {canFind:true,canEnterCode:true,mode:"https"} :
+      {canFind:true,mode:"paired",state,nearby:true,host:"Test Mac",fingerprint:"demo",approvals:0,
+       relayAvailable:true, useRelay, cellularTest, route:cellularTest?"cellular":"direct",
+       connected:state==="paired",comparison:state==="pending"?"1234 5678":"",draft,handoff};
+  }
+  await page.exposeFunction("nativeReply", async msg => {
+    switch(msg.action) {
+      case "session": calls++;return session();
+      case "relay": useRelay=msg.enabled;return {useRelay};
+      case "cellularTest": assert.ok(useRelay); cellularTest=msg.enabled; return {cellularTest};
+      case "nearby": state="pending";return session();
+      case "cancelPairing": state="new";return session();
+      case "agents":return {agents:[{id:"a",name:"Assistant",role:"Assistant"}]};
+      case "machines":return {machines:[]};
+      case "runs":return {runs:[...turns].reverse()};
+      case "create":{
+        assert.equal(msg.replyToRunId,"second");
+        await delayCreate;
+        const queued={...second,id:"third",prompt:msg.prompt,result:"",state:"queued"};
+        turns.push(queued);
+        return queued;
+      }
+      case "events":
+        if(msg.id==="third") await delayEvents;
+        const events=streaming && msg.id==="third" && !msg.after
+          ? [{type:"message.delta",seq:1,payload:{text:"Three"}}] : [];
+        return {run:turns.find(t=>t.id===msg.id),turns,events};
+      case "draft":draft=msg.value;return {};
+      case "opened":assert.equal(msg.id,"first");handoff="";opened++;return {};
+      case "disconnect":return {cancelled:true};
+      default: errors.push(msg.action);throw Error("Unexpected request");
+    }
+  });
+  await page.addInitScript(() => Object.defineProperty(window,"webkit",{value:{
+    messageHandlers:{harness:{postMessage:msg=>window.nativeReply(msg)}}}}));
+  const button = name => page.getByRole("button",{name,exact:true});
+  const input = page.locator("textarea");
+  const nextPoll = async () => {
+    const start=calls;
+    for(let i=0;i<60 && calls<=start;i++) await page.waitForTimeout(100);
+    assert.ok(calls>start);
+  };
+  await page.goto(pathToFileURL(resolve("iphone/web/index.html")).href);
+  await button("Find my Mac").click();
+  await page.getByText("1234 5678").waitFor();
+  assert.equal(await page.locator("[data-run]").count(),0);
+  await button("Cancel pairing").click();
+  await button("Find my Mac").click();
+  await page.getByText("1234 5678").waitFor();
+  state="paired";
+  await input.waitFor();
+  assert.equal(opened,1);
+  assert.equal(await page.locator(".hr-me").count(),2);
+  await input.fill("Draft only");
+  await nextPoll();
+  assert.deepEqual(draft, {key:"reply-second",text:"Draft only"});
+  await page.reload();
+  await input.waitFor();
+  assert.equal(await input.inputValue(),"Draft only");
+  await input.fill("Slow reply");
+  await button("Send reply").click();
+  await button("Sending…").waitFor();
+  assert.ok(await button("Sending…").isDisabled());
+  releaseCreate();
+  await page.getByText("Slow reply",{exact:true}).waitFor();
+  assert.equal(await page.locator(".hr-me").count(),3,"Queued reply retains both earlier turns");
+  assert.equal(await page.getByText("Two",{exact:true}).count(),1);
+  const progress=page.locator(".hr-section").getByRole("status");
+  async function inChat(element) {
+    await element.waitFor();
+    assert.ok(await element.evaluate(el=>{
+      const frame=el.closest("main").getBoundingClientRect(), box=el.getBoundingClientRect();
+      return box.top>=frame.top && box.bottom<=frame.bottom;
+    }),device+" should keep "+await element.textContent()+" in view in a long chat");
+  }
+  await inChat(progress.filter({hasText:"Waiting to start…"}));
+  turns[2].state="running";
+  releaseEvents();
+  await inChat(progress.filter({hasText:"Working on your reply…"}));
+  state="offline";
+  await button("Connection, offline").waitFor();
+  assert.equal(await progress.count(),0);
+  await inChat(button("Retry"));
+  state="paired";
+  await inChat(progress.filter({hasText:"Working on your reply…"}));
+  streaming=true;
+  await inChat(page.getByText("Three",{exact:true}));
+  assert.equal(await progress.count(),0);
+  Object.assign(turns[2],{state:"completed",result:"Three"});
+  await button("Send reply").waitFor();
+  assert.equal(await progress.count(),0);
+  assert.equal(await page.getByText("Three",{exact:true}).count(),1);
+  assert.equal(await page.locator(".hr-me").count(),3,"The server response replaces the pending reply once");
+  await page.getByRole("navigation").getByRole("button",{name:"Chats"}).click();
+  assert.equal(await page.locator("[data-run]").count(),1);
+  await page.getByText("A test chat",{exact:true}).waitFor();
+  await button("Approvals").click();
+  await page.getByText(/Review requests on your Mac/).waitFor();
+  await button("Devices").click();
+  await page.getByText(/Chats only/).waitFor();
+  await button("Use encrypted relay").click();
+  await button("Test cellular").click();
+  await page.getByText(/Cellular verified/).waitFor();
+  await page.getByText(/Connected · Cellular · Encrypted relay/).waitFor();
+  await button("Connection, cellular").waitFor();
+  state="offline";
+  await page.getByText(/Couldn’t reach your Mac over cellular/).waitFor();
+  assert.equal(await page.getByText(/Cellular verified/).count(),0);
+  await button("End cellular test").click();
+  state="paired";
+  await page.getByText(/Connected · Direct · Encrypted/).waitFor();
+  await button("Test cellular").click();
+  await page.getByText(/Cellular verified/).waitFor();
+  cellularTest=false;
+  await page.getByText(/Connected · Direct · Encrypted/).waitFor();
+  await button("Turn off relay").click();
+  await button("Use encrypted relay").waitFor();
+  await page.locator("summary").click();
+  await nextPoll();
+  await nextPoll();
+  assert.equal(await page.locator("details[open]").count(),1);
+  await button("Forget Mac").click();
+  await page.getByText(/Chats only/).waitFor();
+  await page.getByRole("navigation").getByRole("button",{name:"Chats"}).click();
+  await page.locator('[data-act="new"]').click();
+  assert.equal(await page.locator("select").count(),0);
+  await input.fill("Offline copy");
+  state="offline";
+  await button("Connection, offline").waitFor();
+  assert.equal(await button("Send").isDisabled(),true);
+  assert.equal(await input.inputValue(),"Offline copy");
+  state="paired";
+  await button("Connection, online").waitFor();
+  assert.equal(await button("Send").isEnabled(),true);
+  state="revoked";
+  await page.getByText(/no longer has access/).waitFor();
+  assert.equal(await input.count(),0);
+  assert.equal(await page.getByText("A test chat").count(),0);
+  assert.deepEqual(errors,[]);
+  console.log(device, "passed long chat history, visible sending and reply progress, streaming, relay opt-in, verified cellular, outage, manual and automatic return, nearby comparison, cancellation, handoff, chat grouping, restricted access, draft restore, offline recovery and revocation.");
+  await page.close();
+}
+(async()=>{
+  const browser=await webkit.launch();
+  try {await Promise.all(["iPhone 13","iPhone SE","iPhone 13 landscape"].map(device=>nearby(browser,device)));}
+  finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});

@@ -1,9 +1,14 @@
 // Requests run on PairedPhone's serial transport queue. The Keychain identity belongs to one HTTPS origin.
 #import <Foundation/Foundation.h>
+#import "CellularTest.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <stdlib.h>
 #include <string.h>
 
+extern void *oh_link_new(const uint8_t *,const char *,uint16_t,const char *);
+extern char *oh_link_call(void *,const char *);
+extern void oh_link_response_free(char *);
+extern void oh_link_free(void *);
 @interface OHNoRedirect : NSObject <NSURLSessionTaskDelegate>
 @end
 @implementation OHNoRedirect
@@ -16,6 +21,8 @@
 @property(nonatomic, strong) NSURLSession *session;
 @property(nonatomic, copy) NSString *credential;
 @property(nonatomic, strong) NSURL *url;
+@property(nonatomic) void *nearby;
+@property(nonatomic,strong) CellularTest *test;
 @end
 @implementation OHTransport
 @end
@@ -26,10 +33,22 @@ static NSString *hexBytes(const uint8_t *bytes, size_t length) {
     return result;
 }
 
-void *oh_phone_new(const uint8_t *seed, const char *origin) {
+void *oh_phone_new(const uint8_t *seed, const char *origin, BOOL cellular) {
     if (!seed || !origin) return NULL;
     OHTransport *link = [OHTransport new];
     link.credential = hexBytes(seed, 32);
+    if(strncmp(origin,"nearby|",7)==0){
+        if(cellular){
+            NSArray *parts=[[NSString stringWithUTF8String:origin] componentsSeparatedByString:@"|"];
+            if(parts.count!=4)return NULL;
+            link.test=[[CellularTest alloc] initWithRelay:parts.lastObject];
+            if(!link.test)return NULL;
+        }
+        link.nearby=oh_link_new(seed,origin,link.test.port,link.test.nonce.UTF8String);
+        if(!link.nearby)return NULL;
+        return (__bridge_retained void *)link;
+    }
+    if(cellular)return NULL;
     link.url = [[NSURL URLWithString:[NSString stringWithUTF8String:origin]] URLByAppendingPathComponent:@"phone/request"];
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.HTTPCookieStorage = nil;
@@ -50,6 +69,14 @@ char *oh_phone_id(const void *ptr) {
 char *oh_phone_call(const void *ptr, const char *json) {
     if (!ptr || !json) return NULL;
     OHTransport *link = (__bridge OHTransport *)ptr;
+    if(link.nearby){
+        char *reply=oh_link_call(link.nearby,json);
+        if(!reply)return NULL;
+        // An authenticated response alone cannot attest to the interface used.
+        char *copy=(!link.test || link.test.verified) ? strdup(reply) : NULL;
+        oh_link_response_free(reply);
+        return copy;
+    }
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:link.url];
     r.HTTPMethod = @"POST";
     r.HTTPBody = [NSData dataWithBytes:json length:strlen(json)];
@@ -74,5 +101,6 @@ void oh_phone_string_free(char *text) { free(text); }
 void oh_phone_free(void *ptr) {
     if (!ptr) return;
     OHTransport *link = (__bridge_transfer OHTransport *)ptr;
+    if(link.nearby)oh_link_free(link.nearby);
     [link.session invalidateAndCancel];
 }

@@ -2,9 +2,7 @@
 
 ## Start here on Mac and iPhone
 
-The Mac hosts your workspace. The setup wizard prepares your first Codex assistant, connects your ChatGPT account, and pairs your iPhone with a QR code. Start with the [Mac and iPhone setup guide](docs/MAC_IPHONE_SETUP.md). It explains how to find the signed Mac download and matching TestFlight invitation when the beta is released.
-
-
+[Set up Open Harness on Mac and iPhone](docs/MAC_IPHONE_SETUP.md). On your Mac, continue with ChatGPT and start your first chat. To pick it up on your iPhone, choose **Continue on iPhone**, then **Find my Mac** on the phone. Check the matching numbers before pairing. Nearby access works on the same private network. Public downloads require a signed Mac release and an approved iPhone invitation.
 
 ## Native headless application
 

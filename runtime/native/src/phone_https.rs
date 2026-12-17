@@ -99,10 +99,47 @@ pub async fn listen(app: App) -> Result<()> {
     Ok(())
 }
 
+const TAILSCALE_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+#[cfg(any(target_os = "macos", test))]
+fn waiting_for_approval(extensions: &str) -> bool {
+    extensions.lines().any(|line| {
+        line.trim_end().ends_with("[activated waiting for user]")
+            && line
+                .split_whitespace()
+                .any(|field| field == "io.tailscale.ipn.macsys.network-extension")
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn check_network_extension() -> Result<()> {
+    // The standalone app's status command can hang until the user approves its extension.
+    // If macOS can't report extension state, let the normal Tailscale check decide.
+    let check = Command::new("/usr/bin/systemextensionsctl")
+        .args(["list", "com.apple.system_extension.network_extension"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), check).await
+        && output.status.success()
+    {
+        ensure!(
+            !waiting_for_approval(&String::from_utf8_lossy(&output.stdout)),
+            "macOS is waiting for approval. In System Settings → General → Login Items & Extensions, \
+             click ⓘ next to Network Extensions. Turn on Tailscale Network Extension, choose Done \
+             and allow the VPN. Sign in to Tailscale, then try again."
+        );
+    }
+    Ok(())
+}
+
 async fn tailscale(args: &[&str]) -> Result<Vec<u8>> {
-    let app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-    let cli = if std::path::Path::new(app).is_file() {
-        app
+    let cli = if Path::new(TAILSCALE_APP).is_file() {
+        #[cfg(target_os = "macos")]
+        if args == ["status", "--json"] {
+            check_network_extension().await?;
+        }
+        TAILSCALE_APP
     } else {
         "tailscale"
     };
@@ -121,10 +158,23 @@ async fn tailscale(args: &[&str]) -> Result<Vec<u8>> {
 pub struct ServePermission(pub String);
 impl std::fmt::Display for ServePermission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str(
+                "Tailscale needs HTTPS certificates before this Mac can serve private connections.",
+            );
+        }
         f.write_str("Tailscale could not configure private HTTPS. Check that your network permits Serve for this Mac.")
     }
 }
 impl std::error::Error for ServePermission {}
+
+fn certificate_setup_needed(status: &Value) -> bool {
+    // The Tailscale CLI waits for an interactive login when HTTPS is disabled.
+    // Older clients omit this field, so still try Serve on those versions.
+    status
+        .get("CertDomains")
+        .is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+}
 
 fn serves_port(value: &Value, port: &str) -> bool {
     value["TCP"].get(port).is_some()
@@ -185,6 +235,9 @@ pub async fn endpoint(app: &App, configure: bool) -> Result<String> {
             !serves_port(&config, &port),
             "Another service uses the phone port in Tailscale. Its configuration was preserved."
         );
+        if certificate_setup_needed(&status) {
+            return Err(ServePermission(String::new()).into());
+        }
         if let Err(e) = tailscale(&["serve", "--bg", "--https=9443", &target]).await {
             if let Some(id) = status["Self"]["ID"].as_str().filter(|s| {
                 !s.is_empty()
@@ -214,6 +267,18 @@ pub async fn endpoint(app: &App, configure: bool) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
+    fn approval_must_be_pending_for_the_tailscale_extension() {
+        let pending = "*\tTEAM\tio.tailscale.ipn.macsys.network-extension (1.2/3)\tTailscale Network Extension\t[activated waiting for user]";
+        let enabled = pending.replace("waiting for user", "enabled");
+        let other = pending.replace("macsys.", "macsys.other.");
+        assert!(waiting_for_approval(&format!(
+            "network extensions\n{pending}\n"
+        )));
+        assert!(!waiting_for_approval(&format!("{other}\n{enabled}")));
+        assert!(!waiting_for_approval(""));
+    }
+
+    #[test]
     fn workspace_socket_is_short_stable_and_distinct() {
         let long = PathBuf::from("/Users/A long name").join("a".repeat(110));
         let short = socket_path(&long);
@@ -224,6 +289,16 @@ mod tests {
             socket_path(Path::new("/tmp/work")),
             Path::new("/tmp/work/phone.sock")
         );
+    }
+
+    #[test]
+    fn detect_disabled_certificates_without_guessing_on_older_clients() {
+        assert!(certificate_setup_needed(&json!({"CertDomains": null})));
+        assert!(certificate_setup_needed(&json!({"CertDomains": []})));
+        assert!(!certificate_setup_needed(
+            &json!({"CertDomains": ["mac.test.ts.net"]})
+        ));
+        assert!(!certificate_setup_needed(&json!({})));
     }
 
     #[test]

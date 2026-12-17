@@ -1,5 +1,5 @@
 [workspace]
-members = ["runtime/native", "runtime/rust-runner", "runtime/agent-tools"]
+members = ["runtime/native", "runtime/rust-runner", "runtime/agent-tools", "runtime/phone-link"]
 default-members = ["runtime/native"]
 exclude = ["src-tauri"]
 resolver = "3"

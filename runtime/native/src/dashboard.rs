@@ -39,6 +39,15 @@ pub fn router() -> Router<App> {
                 )
             }),
         )
+        .route(
+            "/assets/devices.js",
+            get(|| async {
+                html::asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("dashboard/devices.js"),
+                )
+            }),
+        )
         .merge(phone::router())
         .route("/assets/dashboard.css", get(css))
         .route("/ui/signout", post(sign_out))
@@ -46,6 +55,16 @@ pub fn router() -> Router<App> {
         .route("/ui/agents", get(agents::get))
         .route("/ui/agents/create", post(agents::create))
         .route("/ui/agents/select", post(agents::select))
+        .route(
+            "/assets/setup.js",
+            get(|| async {
+                html::asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("dashboard/setup.js"),
+                )
+            }),
+        )
+        .route("/ui/approvals", get(jobs::approvals))
         .route("/ui/jobs", get(jobs::get))
         .route("/ui/jobs/{id}", get(jobs::watch))
         .route("/ui/jobs/submit", post(jobs::submit))
@@ -115,10 +134,13 @@ async fn entry(
     Query(query): Query<std::collections::HashMap<String, String>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Response {
-    let landing = if query.get("setup").is_some_and(|v| v == "auto")
-        && setup::landing(&app, &headers, addr)
+    let landing = if query.get("setup").is_some_and(|v| v == "auto") && setup::local(&headers, addr)
     {
-        "/ui/setup"
+        if setup::needs_setup(&app).await {
+            "/ui/setup"
+        } else {
+            "/ui/jobs"
+        }
     } else {
         "/ui/agents"
     };

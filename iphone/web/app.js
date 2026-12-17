@@ -36,6 +36,11 @@
   let connected = false;
   let host = "";
   let mode = "https";
+  let modern = false, nearby = false, comparison = "", lastSeen = null;
+  let canApproveOnPhone = true, relayAvailable = false, useRelay = false;
+  let cellularTest = false, route = "", switchingRoute = false;
+  let draftTimer = null, savedKey = "", lastMarkup = "";
+  let canEnterCode = false;
   let pairState = "";
   let fingerprint = "";
   let machines = [];
@@ -87,7 +92,7 @@
   }
 
   function mutationsDisabled() {
-    return !connected || Boolean(pollError) || creating || steering || deciding;
+    return !connected || Boolean(pollError) || (cellularTest && route !== "cellular") || creating || steering || deciding;
   }
 
   async function bridge(action, args = {}) {
@@ -123,7 +128,7 @@
   }
 
   function allowed(run, capability) {
-    if (!run) return false;
+    if (!run || (capability === "canDecide" && !canApproveOnPhone)) return false;
     if (typeof run[capability] === "boolean") return run[capability];
     return mode === "https" && isHermes(run.agent_id);
   }
@@ -189,7 +194,19 @@
   }
 
   function syncBanners() {
-    return `${banner(pollError, pollError ? "hr-error" : "")}${banner(mutationError, mutationError ? "hr-error" : "")}`;
+    const offline = pollError
+      ? `<div class="hr-banner hr-error hr-retry" role="status"><span>${escape(pollError)}</span>${makeButton("retry", "Retry", "hr-btn hr-outline")}</div>`
+      : "";
+    return `<div data-messages>${offline}${banner(mutationError, "hr-error")}</div>`;
+  }
+
+  function pollMessage(error) {
+    if (cellularTest && !error?.message) return "Couldn’t reach your Mac over cellular. Check mobile data for Open Harness or end the test in Devices.";
+    const text = error?.message || "";
+    if (!text || /^(load failed|failed to fetch|network request failed|the desktop is offline or unreachable\.?)$/i.test(text)) {
+      return "Can’t reach the desktop. Check your connection and keep Open Harness open on the Mac. Retrying automatically.";
+    }
+    return text;
   }
 
   function mergeEvents(existing, page) {
@@ -279,7 +296,7 @@
       return;
     }
     if (job.kind === "steer") {
-      if ((drafts[job.key] || "").trim() === job.text) delete drafts[job.key];
+      if ((drafts[job.key] || "").trim() === job.text) { delete drafts[job.key]; if (job.key === savedKey) rememberDraft(job.key); }
       announce("Follow-up delivered");
     } else if (view.screen === "approval" && view.approvalId === job.approvalId) {
       view.screen = "run";
@@ -355,17 +372,20 @@
       }
     }
     flush();
-    if (result && String(result) !== lastAnswer) {
+    // A stream can include progress paragraphs before the final answer returned by the run.
+    const finalText = String(result || "").trim();
+    const streamed = lastAnswer.trim();
+    if (finalText && streamed !== finalText && !streamed.endsWith("\n" + finalText)) {
       addAnswer(String(result));
     }
     return lines;
   }
 
-  function transcript(events) {
+  function transcript(events, historyLength) {
     return `<ol class="hr-timeline">${events
       .map(
-        ([who, body]) =>
-          `<li><div><b>${escape(who)}</b><p>${escape(body)}</p></div></li>`,
+        ([who, body], i) =>
+          `<li${who === "You" ? ' class="hr-me"' : ""}${i > 0 && i === historyLength ? " data-current-turn" : ""}><div><b>${escape(who)}</b><p>${escape(body)}</p></div></li>`,
       )
       .join("")}</ol>`;
   }
@@ -413,21 +433,146 @@
 
   function runRow(run) {
     const title = run.prompt || "(No prompt)";
-    return `<button type="button" class="hr-row hr-runrow" data-run="${escape(run.id)}">${avatar(run.agent_id)}<span class="hr-row-copy"><b>${escape(title)}</b><small>${escape(agentName(run.agent_id))} · ${escape(runLabel(run.id))}</small></span>${statusBadge(run.state)}</button>`;
+    return `<button type="button" class="hr-row hr-runrow" data-run="${escape(run.id)}">${avatar(run.agent_id)}<span class="hr-row-copy"><b>${escape(title)}</b><small>${escape(agentName(run.agent_id))}${modern ? "" : ` · ${escape(runLabel(run.id))}`}</small></span>${statusBadge(run.state)}</button>`;
+  }
+
+  function nearbyView(paired) {
+    const pending = pairState === "pending" && comparison;
+    const revoked = pairState === "revoked";
+    const hint = {
+      expired: "The invitation expired. Create a new one on your Mac.",
+      unknown: "This invitation is no longer active. Start again on the Mac.",
+      revoked: "This iPhone no longer has access. To reconnect, start a new pairing on the Mac.",
+      locked: "Unlock this iPhone to reconnect.",
+      offline: "Keep your Mac awake with Open Harness open. Check that both devices are on the same network. We’ll keep trying.",
+    };
+    return `${syncBanners()}<section class="hr-connect" aria-labelledby="connect-title">
+      <div class="hr-connect-mark" aria-hidden="true"><span class="hr-logo"><b></b><b></b><b></b></span></div>
+      <h1 id="connect-title">${!paired ? "Connect to your Mac" : pending ? "Check both screens" : escape(host || "Your Mac")}</h1>
+      ${!paired ? `<p>On your Mac, open Open Harness and choose <strong>Devices → Add iPhone</strong>. Keep both devices on the same Wi-Fi.</p>
+      <div class="hr-connect-actions">${makeButton("nearby","Find my Mac","hr-btn hr-wide",booting)}
+        <details><summary>Other ways to connect</summary>
+          ${makeButton("pair","Scan private QR code","hr-btn hr-outline",booting)}
+          ${makeButton("manual","Enter pairing code","hr-btn hr-outline",booting)}
+          ${makeButton("connect","Connect with HTTPS","hr-btn hr-outline",booting)}
+        </details>
+      </div>` : `${pending ? `<code class="hr-code">${escape(comparison)}</code><p>Only if the numbers match, choose <strong>Numbers match · Pair</strong> on ${escape(host)}. This iPhone will be able to read chats and send messages using your plan.</p>` : `<p>${escape(hint[pairState] || "Open Devices on your Mac to check the connection.")}</p>${pairState === "offline" ? makeButton("retry","Try again") : ""}`}
+      ${revoked ? makeButton("nearby","Find my Mac") : makeButton("disconnect", pending ? "Cancel pairing" : "Forget Mac","hr-btn hr-outline")}`}
+    </section>`;
+  }
+
+  function chatsView() {
+    const threads = new Map();
+    for (const run of runs) {
+      const id = run.conversation_id || run.id;
+      if (!threads.has(id)) threads.set(id, {...run});
+      if (run.prompt) threads.get(id).prompt = run.prompt;
+    }
+    return `${syncBanners()}<div class="hr-between"><h1>Chats</h1>${makeButton("new", icon("plus")+" New chat")}</div>
+      ${approvalAlert()}${threads.size ? `<div class="hr-rows">${[...threads.values()].map(runRow).join("")}</div>` : '<p class="hr-empty">Start a chat here or on your Mac.</p>'}
+      <details><summary>Advanced</summary>${agentsList()}</details>`;
+  }
+
+  function approvalsView() {
+    const waiting = [...pendingApprovals.values()].filter(item => runById(item.runId)?.state === "waiting_approval");
+    return `${syncBanners()}<h1>Approvals</h1>
+      ${canApproveOnPhone ? "" : '<p class="hr-device">Review requests on your Mac. You can change this iPhone’s access in Devices on the Mac.</p>'}
+      ${waiting.length ? `<div class="hr-rows">${waiting.map(item => `<button class="hr-row" ${canApproveOnPhone ? `data-approval="${escape(item.approvalId)}"` : `data-run="${escape(item.runId)}"`}><span class="hr-row-copy"><b>${escape(agentName(item.agentId))}</b><small>${escape(item.detail)}</small></span>${icon("chev")}</button>`).join("")}</div>` : '<p class="hr-empty">No requests waiting for you.</p>'}`;
+  }
+
+  function routeName() {
+    if (pollError) return "";
+    if (cellularTest) return route === "cellular" ? "Cellular · Encrypted relay" : "Cellular";
+    if (route === "direct") return "Direct · Encrypted";
+    if (route === "relay") return "Encrypted relay";
+    return "";
+  }
+
+  function devicesView() {
+    return `${syncBanners()}<h1>Devices</h1><section class="hr-device"><h2>${escape(host)}</h2>
+      <p>${pollError ? "Reconnecting…" : cellularTest && route !== "cellular" ? "Checking cellular…" : "Connected · " + (nearby ? (routeName() || "Private connection") : "HTTPS")}</p>
+      ${lastSeen && !(cellularTest && !route) ? `<p class="hr-sub">Last connected ${escape(lastSeen.toLocaleString())}</p>` : ""}
+      <p>${canApproveOnPhone ? "Chats and approvals" : "Chats only · Approve actions on your Mac"}</p>
+      </section>${nearby ? `<section class="hr-device"><h2>Use away from home</h2>
+      ${relayAvailable ? `<p>The optional Iroh relay can see connection times and network addresses. Messages stay encrypted. Keep your Mac awake. Mobile data may apply.</p>
+      <div class="hr-stack">${useRelay ? `<p>${cellularTest
+        ? (route === "cellular" && !pollError ? "Cellular verified. " : "") + "The test ends automatically after two minutes. You can keep chatting."
+        : "Test over cellular for two minutes without changing Wi-Fi settings."}</p>
+      ${makeButton("cellularTest", cellularTest ? "End cellular test" : "Test cellular")}` : ""}
+      ${cellularTest ? "" : makeButton("relay", useRelay ? "Turn off relay" : "Use encrypted relay","hr-btn hr-outline")}</div>` : "<p>Enable the optional encrypted relay in Devices on your Mac to connect over cellular.</p>"}</section>` : ""}
+      <details><summary>Advanced</summary>${makeButton("connection","Connection details","hr-btn hr-outline")}</details>
+      <div class="hr-stack"><p>Forgetting this Mac clears this connection and unsent drafts.</p>${makeButton("disconnect",mode==="paired" ? "Forget Mac" : "Disconnect","hr-btn hr-outline")}</div>`;
+  }
+
+  function readAccess(session) {
+    canApproveOnPhone = session.mode !== "paired" ||
+      (session.approvals == null ? !session.nearby : session.approvals === true || session.approvals === 1);
+    relayAvailable = !!session.relayAvailable;
+    useRelay = !!session.useRelay;
+    cellularTest = !!session.cellularTest;
+    route = session.route || "";
+    if (session.connected) lastSeen = new Date();
+  }
+
+  function rememberDraft(key) {
+    if (!modern || mode !== "paired" || !connected) return;
+    clearTimeout(draftTimer);
+    savedKey = key;
+    draftTimer = window.setTimeout(flushDraft, drafts[key] ? 250 : 0);
+  }
+
+  function flushDraft() {
+    if (!draftTimer || !savedKey) return;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    const key = savedKey;
+    const current = generation;
+    bridge("draft", {value: drafts[key] ? {key, text:drafts[key]} : {}}).catch(() => {
+      if (current === generation) { mutationError = "Your draft couldn’t be saved. Keep the app open."; render(); }
+    });
+  }
+
+  function latestTurn(id) {
+    const thread = runById(id)?.conversation_id;
+    return thread ? runs.find(run => run.conversation_id === thread) : runById(id);
+  }
+
+  async function resumeChat(session) {
+    const {key, text} = session.draft || {};
+    const hasDraft = typeof key === "string" && typeof text === "string" && text.length <= 12000;
+    if (hasDraft && key.startsWith("new-") && agentById(key.slice(4))) {
+      drafts[key] = text;
+      savedKey = key;
+      Object.assign(view,{screen:"new", agentId:key.slice(4), origin:"activity"});
+      return;
+    }
+    const reply = hasDraft && key.startsWith("reply-") && runById(key.slice(6));
+    const run = latestTurn(reply ? reply.id : session.handoff);
+    if (!run) return;
+    if (reply) {
+      savedKey = "reply-" + run.id;
+      drafts[savedKey] = text;
+    }
+    Object.assign(view, {screen:"run", runId:run.id, agentId:run.agent_id, origin:"activity",tab:"activity"});
+    await fetchEvents(run.id);
+    if (nearby && !reply && session.handoff) {
+      await bridge("opened",{id:session.handoff});
+    }
   }
 
   function connectView() {
     const paired = mode === "paired";
+    if (modern && (!paired || nearby)) return nearbyView(paired);
     const hints = {
-      pending: "Compare the phone fingerprint below with the one on your desktop, then confirm the phone in Remote Access.",
+      pending: "Compare the phone fingerprint below with the one on your desktop, then confirm the phone under Devices on the Mac.",
       revoked: "This phone’s access was revoked. Forget this desktop to pair again.",
       unknown: "The desktop has no active pairing for this phone. Forget it to scan a new invitation.",
       capacity: "The desktop has reached its phone limit. Revoke an unused phone on the desktop to continue.",
       expired: "This pairing invitation has expired. Forget it, then generate a new code on the desktop.",
       locked: "Unlock the iPhone to reconnect to your desktop.",
       unreadable: "The saved pairing could not be read. Forget this desktop, then scan a new code.",
-      offline: "Waiting for the desktop. Keep Open Harness running and Remote Access enabled.",
-      unavailable: "Remote Access is unavailable on this desktop."
+      offline: "Waiting for the desktop. Keep Open Harness running and private HTTPS enabled under Devices.",
+      unavailable: "Private HTTPS is unavailable. Check Devices on your Mac."
     };
     const busy = booting ? "Checking session…" : "";
     return `${banner(busy)}${syncBanners()}
@@ -436,11 +581,15 @@
           <span class="hr-logo"><b></b><b></b><b></b></span>
         </div>
         <h1 id="connect-title">${paired ? (pairState === "pending" ? "Confirm this iPhone" : "Paired desktop") : "Connect"}</h1>
-        <p>${paired ? escape(hints[pairState] || "Connecting to your desktop…") : "Scan the QR code in Remote Access on your desktop to follow agents across networks."}</p>
-        ${paired ? `<p class="hr-sub">${escape(host)}</p>${pairState === "pending" ? `<code style="display:block;overflow-wrap:anywhere">${escape(fingerprint)}</code>` : ""}
+        <p>${paired ? escape(hints[pairState] || "Connecting to your desktop…") : canEnterCode ? "Under Devices → Advanced · Tailscale on your Mac, choose Pair a phone. Scan the QR code or choose Pair manually to copy the invitation." : "Scan the QR code under Devices on your Mac to connect."}</p>
+        ${paired ? `<p class="hr-sub">${escape(host)}</p>${pairState === "pending" ? `<code class="hr-fingerprint">${escape(fingerprint)}</code>` : ""}
+          ${!pollError && ["offline","unavailable","locked"].includes(pairState) ? makeButton("retry","Retry") : ""}
           ${makeButton("disconnect","Forget desktop","hr-btn hr-outline",false)}` :
-          `${makeButton("pair","Pair with desktop","hr-btn hr-wide",booting)}
-          ${makeButton("connect","Connect with HTTPS","hr-btn hr-outline",booting)}`}
+          `<div class="hr-connect-actions">
+            ${makeButton("pair","Pair with desktop","hr-btn hr-wide",booting)}
+            ${canEnterCode ? makeButton("manual","Enter pairing code","hr-btn hr-outline",booting) : ""}
+            ${makeButton("connect","Connect with HTTPS","hr-btn hr-outline",booting)}
+          </div>`}
       </section>`;
   }
 
@@ -465,6 +614,7 @@
   }
 
   function activityView() {
+    if (modern) return chatsView();
     const body = runs.length
       ? `<div class="hr-rows">${runs.map(runRow).join("")}</div>`
       : '<p class="hr-empty">No runs yet.</p>';
@@ -515,21 +665,28 @@
     const steerDisabled = mutationsDisabled() || awaiting.has(run.id) || !canSteer || !(drafts[replyKey] || "").trim();
     const turns = run.turns || [];
     const latest = turns.at(-1);
-    const history = turns.slice(0, Math.max(0, turns.findIndex(turn => turn.id === run.id))).map(turn =>
-      `<article><strong>You</strong><p>${escape(turn.prompt)}</p><strong>Agent</strong><p>${escape(turn.result || stateLabels[turn.state] || turn.state)}</p></article>`
-    ).join("");
+    const history = turns.slice(0, Math.max(0, turns.findIndex(turn => turn.id === run.id))).flatMap(turn => [
+      ["You", turn.prompt],
+      [agentName(run.agent_id), turn.result || stateLabels[turn.state] || turn.state],
+    ]);
     const thread =
-      lines.length > 0
-        ? transcript(lines)
+      lines.length || history.length
+        ? transcript([...history, ...lines], history.length)
         : '<p class="hr-empty">No events yet for this run.</p>';
-    return `${back(where)}${syncBanners()}
-      <div class="hr-between"><span class="hr-mono">${escape(runLabel(run.id))}</span>${statusBadge(run.state)}</div>
-      <div class="hr-stack"><h1>Conversation</h1></div>
-      <div class="hr-meta">${escape(agent?.name || "Agent")}${run.machine_id ? ` · ${escape(run.machine_id)}` : ""}</div>
+    const pendingReply = modern && connected && !pollError && lines.length === 1 && run.prompt &&
+      (run.state === "queued" || run.state === "running");
+    const progress = pendingReply
+      ? `<div class="hr-progress" role="status"><span class="hr-dot" aria-hidden="true"></span>${run.state === "queued" ? "Waiting to start…" : "Working on your reply…"}</div>`
+      : "";
+    return `${back(where)}${modern ? "" : syncBanners()}
+      <div class="hr-between"><h1>Conversation</h1>${statusBadge(run.state)}</div>
+      <div class="hr-meta">${escape(agent?.name || "Agent")}${!modern && run.machine_id ? ` · ${escape(run.machine_id)}` : ""}</div>
       ${awaiting.has(run.id) ? banner("Waiting for the worker to confirm.") : ""}
       ${run.error ? banner(run.error, "hr-error") : ""}
+      ${!canApproveOnPhone && run.state==="waiting_approval" ? banner("Review this request on the Mac.") : ""}
       ${canApprove ? `<div class="hr-actions">${makeButton("open-approval", `Review request ${icon("chev")}`, "hr-btn", mutationsDisabled())}</div>` : ""}
-      <section class="hr-section">${history}${thread}</section>
+      <section class="hr-section">${thread}${progress}</section>
+      ${modern ? syncBanners() : ""}
       ${
         canSteer
           ? `<form class="hr-form" data-form="reply" novalidate>
@@ -539,7 +696,7 @@
           : ""
       }
       ${latest && latest.id !== run.id ? `<button class="hr-btn" data-run="${escape(latest.id)}">Open latest turn</button>` :
-        terminalStates.has(run.state) && latest ? `<form class="hr-form" data-form="continue">${draftField("Reply",replyKey,"Continue the conversation…")}${makeButton("send","Send reply","hr-btn",mutationsDisabled() || !(drafts[replyKey] || "").trim())}</form>` : ""}`;
+        terminalStates.has(run.state) && latest ? `<form class="hr-form" data-form="continue">${draftField("Reply",replyKey,"Continue the conversation…")}${makeButton("send",creating ? "Sending…" : "Send reply","hr-btn",mutationsDisabled() || !(drafts[replyKey] || "").trim())}</form>` : ""}`;
   }
 
   function approvalView() {
@@ -579,7 +736,7 @@
     const options = agents
       .map(
         (item) =>
-          `<option value="${escape(item.id)}"${item.id === pick ? " selected" : ""}>${escape(item.name)} · ${escape(item.role || "Agent")}</option>`,
+          `<option value="${escape(item.id)}"${item.id === pick ? " selected" : ""}>${escape(item.name)}${item.role && item.role!==item.name ? ` · ${escape(item.role)}` : ""}</option>`,
       )
       .join("");
     const disabled = mutationsDisabled() || !agents.length || !(drafts[key] || "").trim();
@@ -590,37 +747,42 @@
           ? "Run thread"
           : tabs[view.origin] || tabs[view.tab];
     return `${back(label)}${syncBanners()}
-      <h1>New run</h1>
+      <h1>${modern ? "New chat" : "New run"}</h1>
       ${
         agents.length
           ? `<form class="hr-form" data-form="new" novalidate>
-            <label for="hr-agent-pick"><span>Agent</span><select id="hr-agent-pick" data-pick name="agent"${mutationsDisabled() ? " disabled" : ""}>${options}</select></label>
-            ${draftField("Task", key, `What should ${agent?.name || "this agent"} do?`)}
-            <p class="hr-sub">The coordinator queues this task when a run slot opens.</p>
-            ${makeButton("send", creating ? "Queueing…" : `Queue run ${icon("diag")}`, "hr-btn", disabled)}
+            ${modern && agents.length === 1 ? `<input type="hidden" data-pick value="${escape(pick)}">` :
+              `<label for="hr-agent-pick"><span>Agent</span><select id="hr-agent-pick" data-pick name="agent"${mutationsDisabled() ? " disabled" : ""}>${options}</select></label>`}
+            ${draftField(modern ? "Message" : "Task", key, modern ? "What would you like help with?" : `What should ${agent?.name || "this agent"} do?`)}
+            ${modern ? "" : '<p class="hr-sub">The coordinator queues this task when a run slot opens.</p>'}
+            ${makeButton("send", modern ? (creating ? "Sending…" : "Send") : creating ? "Queueing…" : `Queue run ${icon("diag")}`, "hr-btn", disabled)}
           </form>`
           : '<p class="hr-empty">Add an agent on the desktop workspace before queuing a run.</p>'
       }`;
   }
 
   function connectionView() {
-    const previous =
-      tabs[returnFromConnection?.screen] ||
-      (returnFromConnection?.screen === "run"
-        ? "Run thread"
-        : returnFromConnection?.screen === "agent"
-          ? agentName(returnFromConnection.agentId)
-          : "Workspace");
+    const screen = returnFromConnection?.screen;
+    const previous = screen === "agent" ? agentName(returnFromConnection.agentId) :
+      ({...tabs, run:"Conversation", new:"New run", approval:"Review request"})[screen];
+    const workers = mode === "paired" ? machines.map(machine => {
+      const seen = Date.parse(machine.lastSeenAt);
+      const stamp = Number.isFinite(seen)
+        ? new Date(seen).toLocaleString(undefined, {dateStyle:"short",timeStyle:"short"})
+        : "";
+      const status = pollError ? "Status unavailable" : machine.status || "Unknown";
+      return `<div><dt>${escape(machine.name || machine.id)}</dt><dd>${escape(status)}${stamp ? `<br>Last seen ${escape(stamp)}` : ""}</dd></div>`;
+    }).join("") : "";
     return `${back(previous || "Workspace")}${syncBanners()}<h1>Connection</h1>
       <div class="hr-meta">${host ? escape(host) : "Not connected"}</div>
       <dl class="hr-facts">
         <div><dt>Coordinator</dt><dd>${connected && !pollError ? "Online" : "Offline"}</dd></div>
         <div><dt>Host</dt><dd>${host ? escape(host) : "—"}</dd></div>
-        ${mode === "paired" ? machines.map(machine => `<div><dt>${escape(machine.name || machine.id)}</dt><dd>${escape(machine.status || "Unknown")}${machine.lastSeenAt ? ` · ${escape(machine.lastSeenAt)}` : ""}</dd></div>`).join("") : ""}
+        ${workers}
         <div><dt>Agents</dt><dd>${agents.length ? escape(String(agents.length)) : "—"}</dd></div>
       </dl>
       <div class="hr-stack">
-        <p>${connected ? "Disconnect to clear this session and its drafts." : "Connect from the start screen to resume live runs."}</p>
+        <p>${mode === "paired" ? "Forgetting this desktop clears the pairing and unsent drafts. You’ll need a new invitation to reconnect." : "Disconnecting clears this session and its drafts."}</p>
         ${connected ? makeButton("disconnect", mode === "paired" ? "Forget desktop" : "Disconnect", "hr-btn hr-outline", false) : makeButton("connect", "Connect", "hr-btn hr-outline", booting)}
       </div>`;
   }
@@ -632,6 +794,8 @@
     workspace: workspaceView,
     agents: agentsView,
     activity: activityView,
+    approvals: approvalsView,
+    devices: devicesView,
     agent: agentView,
     run: runView,
     approval: approvalView,
@@ -654,14 +818,16 @@
 
 
 
-  function render({ force = false } = {}) {
+  function render({ force = false, entering = false } = {}) {
     const online = connected && !pollError;
     phone.classList.toggle("hr-off", !online);
     const signal = root.querySelector("[data-signal]");
-    signal.textContent = online ? "Online" : "Offline";
+    const status = online ? (cellularTest ? (route === "cellular" ? "Cellular" : "Checking…") : "Online") : pairState==="pending" ? "Pairing" : "Offline";
+    signal.textContent = status;
+    if(modern) root.querySelector('[data-act="connection"]').classList.toggle("hr-hidden", !connected && !pairState);
     root.querySelector('[data-act="connection"]').setAttribute(
       "aria-label",
-      `Connection, ${online ? "online" : "offline"}`,
+      `Connection, ${status.toLowerCase()}`,
     );
     nav.classList.toggle("hr-hidden", !connected || view.screen === "connect");
     root.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -675,8 +841,32 @@
     const focused = !force ? captureFieldFocus() : null;
     if (focused?.draft) drafts[focused.draft] = focused.value;
     if (!focused) {
+      // Replacing identical controls during a tap cancels that tap in WKWebView.
+      if (!force && body === lastMarkup && main.dataset.view === view.screen) return;
+      lastMarkup = body;
+      // History may arrive after navigation. Keep following replies until the reader scrolls up.
+      const follow = view.screen === "run" && (entering || !main.querySelector("[data-current-turn]") ||
+        main.scrollHeight - main.scrollTop - main.clientHeight <= 4);
+      const expanded = !entering && main.dataset.view === view.screen && main.querySelector("details[open]");
+      main.dataset.view = view.screen;
       main.innerHTML = body;
+      if (expanded) main.querySelector("details")?.setAttribute("open","");
+      const turn = follow && main.querySelector("[data-current-turn]");
+      const feedback = follow && main.querySelector(".hr-progress, .hr-section + [data-messages] .hr-banner");
+      if (feedback) {
+        const offset = feedback.getBoundingClientRect().bottom - main.getBoundingClientRect().bottom +
+          parseFloat(getComputedStyle(main).paddingBottom);
+        if (offset > 0) main.scrollTop += offset;
+      } else if (turn && !main.querySelector('.hr-banner, [data-act="open-approval"]')) {
+        const offset = turn.getBoundingClientRect().top - main.getBoundingClientRect().top - 10;
+        if (offset > 0) main.scrollTop += offset;
+      }
     } else {
+      // Keep the original field (and keyboard) while the connection changes.
+      const messages = main.querySelector("[data-messages]");
+      if (messages && Boolean(messages.querySelector(".hr-retry")) !== Boolean(pollError)) {
+        messages.outerHTML = syncBanners();
+      }
       const submit = main.querySelector('[data-act="send"]');
       if (submit) {
         submit.disabled = sendDisabled(focused.draft, submit.form?.dataset.form);
@@ -687,7 +877,8 @@
   function navigate(next, notice, { force = true } = {}) {
     Object.assign(view, next);
     mutationError = "";
-    render({ force });
+    main.scrollTop = 0;
+    render({ force, entering: true });
     announce(notice || main.querySelector("h1")?.textContent || "");
     const focus =
       main.querySelector(".hr-back") ||
@@ -708,10 +899,13 @@
   }
 
   function sendDisabled(draftKey, formKind) {
-    return mutationsDisabled() || (formKind === "reply" && (awaiting.has(view.runId) || !allowed(runById(view.runId), "canSteer") || !["running", "waiting_input"].includes(runById(view.runId)?.state))) || !(drafts[draftKey] || "").trim();
+    return mutationsDisabled() || (formKind === "continue" && !terminalStates.has(runById(view.runId)?.state)) || (formKind === "reply" && (awaiting.has(view.runId) || !allowed(runById(view.runId), "canSteer") || !["running", "waiting_input"].includes(runById(view.runId)?.state))) || !(drafts[draftKey] || "").trim();
   }
 
   function clearIdentityState() {
+    clearTimeout(draftTimer);
+    draftTimer = lastSeen = null;
+    lastMarkup = savedKey = "";
     agents = [];
     runs = [];
     machines = [];
@@ -736,8 +930,20 @@
     agents = Array.isArray(agentPage.agents) ? agentPage.agents : [];
     const priorTurns = runById(view.runId)?.turns;
     runs = Array.isArray(runPage.runs) ? runPage.runs : [];
+    const latest = latestTurn(view.runId);
+    if (modern && latest && latest.id !== view.runId && view.screen === "run" && !creating && !steering && !awaiting.has(view.runId)) {
+      const old = "reply-" + view.runId, next = "reply-" + latest.id;
+      if (drafts[old] && !drafts[next]) {
+        drafts[next] = drafts[old];
+        delete drafts[old];
+        if (savedKey === old) rememberDraft(next);
+      }
+      const editor = main.querySelector("textarea[data-draft]");
+      if (editor?.dataset.draft === old) editor.dataset.draft = next;
+      view.runId = latest.id;
+    }
     const watched = runById(view.runId);
-    if (watched && priorTurns) watched.turns = priorTurns;
+    if (watched && priorTurns?.some(turn => turn.id === watched.id)) watched.turns = priorTurns;
     const watch = new Set(runs.filter(run => run.state === "waiting_approval").map(run => run.id));
     if (view.runId && (view.screen === "run" || view.screen === "approval")) watch.add(view.runId);
     for (const runId of awaiting.keys()) watch.add(runId);
@@ -749,15 +955,27 @@
     const activeGeneration = generation;
     pollInFlight = true;
     try {
+      let transfer;
       if (mode === "paired") {
         const session = await bridge("session");
         if (activeGeneration !== generation) return;
+        // A transport outage is recoverable. Only keep the current view for the same saved pairing.
+        if (connected && session.mode === "paired" && session.state === "offline" &&
+            host && session.host === host && fingerprint && session.fingerprint === fingerprint) {
+          cellularTest = !!session.cellularTest;
+          route = "";
+          pollError = pollMessage();
+          return;
+        }
         if (!session.connected || !connected) { await applySession(session); return; }
+        readAccess(session);
+        if (nearby && session.handoff) transfer = session;
       }
       await refreshLists();
+      if (transfer && activeGeneration === generation && !captureFieldFocus() && !drafts[savedKey] && !creating && !steering && view.screen !== "approval") await resumeChat(transfer);
       if (activeGeneration === generation) pollError = "";
     } catch (error) {
-      if (activeGeneration === generation) pollError = error.message;
+      if (activeGeneration === generation) pollError = pollMessage(error);
     } finally {
       if (activeGeneration === generation) { pollInFlight = false; render(); }
     }
@@ -777,29 +995,46 @@
 
   async function applySession(session) {
     const wasConnected = connected;
+    if (!modern && session?.canFind) {
+      modern = true;
+      root.classList.add("hr-modern");
+      Object.assign(tabs, {activity:"Chats", approvals:"Approvals", devices:"Devices"});
+      TAB_SCREENS.add("approvals");
+      TAB_SCREENS.add("devices");
+      nav.innerHTML = [["activity","layers"],["approvals","lock"],["devices","cpu"]].map(([id, glyph]) =>
+        `<button type="button" data-tab="${id}">${icon(glyph)}${tabs[id]}</button>`).join("");
+    }
+    readAccess(session || {});
+    nearby = !!session?.nearby;
+    comparison = session?.comparison || "";
+    canEnterCode = session?.canEnterCode === true;
     mode = session?.mode || "https";
     pairState = session?.state || "";
     fingerprint = session?.fingerprint || "";
     connected = Boolean(session?.connected);
     host = String(session?.host || "");
-    const grantLost = ["unavailable", "revoked", "unknown", "expired"].includes(pairState);
+    const grantLost = mode !== "paired" || ["unavailable", "revoked", "unknown", "expired"].includes(pairState);
     if (!connected && (wasConnected || grantLost)) {
       generation++;
       pollInFlight = false;
       creating = steering = deciding = false;
       if (grantLost) clearIdentityState();
     }
+    pollError = "";
     if (connected) {
       const activeGeneration = generation;
+      if (modern && !wasConnected) Object.assign(view, {screen:"activity",tab:"activity",origin:"activity"});
       view.screen = TAB_SCREENS.has(view.screen) ? view.screen : "workspace";
       view.tab = TAB_SCREENS.has(view.tab) ? view.tab : "workspace";
       try {
         await refreshLists();
         if (generation !== activeGeneration) return;
+        if (modern && !wasConnected) await resumeChat(session);
+        if (generation !== activeGeneration) return;
         pollError = "";
       } catch (error) {
         if (generation !== activeGeneration) return;
-        pollError = error.message;
+        pollError = pollMessage(error);
       }
       startPoll();
     } else {
@@ -818,7 +1053,7 @@
     } catch (error) {
       connected = false;
       host = "";
-      pollError = error instanceof Error ? error.message : String(error);
+      pollError = error?.message === "Load failed" ? "Can’t reach the desktop. Check your connection and try again." : pollMessage(error);
       view.screen = "connect";
       render({ force: true });
     } finally {
@@ -832,11 +1067,11 @@
     connecting = true;
     mutationError = "";
     try {
-      const session = await bridge(action);
+      const session = action === "manual" ? await bridge("pair", { manual: true }) : await bridge(action);
       await applySession(session);
       if (!connected) return;
       announce("Connected");
-      navigate({ screen: "workspace", tab: "workspace", origin: "workspace" }, "Connected");
+      if (!modern) navigate({ screen: "workspace", tab: "workspace", origin: "workspace" }, "Connected");
     } catch (error) {
       mutationError = error instanceof Error ? error.message : String(error);
       render({ force: true });
@@ -851,7 +1086,8 @@
     steering = false;
     deciding = false;
     try {
-      const session = await bridge("disconnect");
+      const session = await bridge(nearby && comparison && pairState==="pending" ? "cancelPairing" : "disconnect");
+      if (session.cancelled) return;
       clearIdentityState();
       await applySession(session);
       announce("Disconnected");
@@ -864,14 +1100,14 @@
   function upsertRun(run) {
     const index = runs.findIndex((item) => String(item.id) === String(run.id));
     if (index >= 0) runs[index] = run;
-    else runs.push(run);
+    else runs.unshift(run);
   }
 
   async function submitNew(form) {
     const field = form.querySelector("[data-draft]");
     const select = form.querySelector("[data-pick]");
     const previous = form.dataset.form === "continue" ? runById(view.runId) : null;
-    if (form.dataset.form === "continue" && !previous) return;
+    if (form.dataset.form === "continue" && !terminalStates.has(previous?.state)) return;
     const agentId = previous?.agent_id || select?.value || view.agentId;
     const prompt = field?.value.trim();
     if (mutationsDisabled() || !prompt || !agentId) return;
@@ -884,15 +1120,22 @@
       run = await bridge("create", { agentId, prompt, ...(previous ? {replyToRunId:previous.id} : {}) });
       if (activeGeneration !== generation) return;
       if (typeof run?.id !== "string" || !run.id || run.agent_id !== agentId || typeof run.state !== "string") {
-        throw new Error("The coordinator did not confirm the new run. Check Activity before resubmitting.");
+        throw new Error("Delivery is unconfirmed. Check your conversation before sending again.");
       }
       delete drafts[field.dataset.draft];
+      if (savedKey === field.dataset.draft) { rememberDraft(savedKey); flushDraft(); }
+      // Creation returns only the new turn. Keep the thread visible until
+      // the transcript arrives, which can take another round trip on cellular.
+      if (previous?.conversation_id && previous.turns?.at(-1)?.id === previous.id &&
+          run.conversation_id === previous.conversation_id && run.id !== previous.id && !run.turns) {
+        run.turns = [...previous.turns.slice(-31), {id:run.id, prompt:run.prompt, state:run.state, result:run.result}];
+      }
       upsertRun(run);
       eventCache.delete(run.id);
       eventCursors.delete(run.id);
       navigate(
         { screen: "run", tab: "activity", agentId, runId: run.id, origin: "activity" },
-        "Run queued",
+        modern ? "Message sent" : "Run queued",
       );
       await acknowledge(run);
       try {
@@ -901,7 +1144,7 @@
         render();
       } catch (error) {
         if (activeGeneration !== generation) return;
-        pollError = error instanceof Error ? error.message : String(error);
+        pollError = pollMessage(error);
         render({ force: true });
       }
     } catch (error) {
@@ -977,6 +1220,7 @@
     const btn = event.target.closest("button");
     if (!btn || btn.disabled) return;
     if (btn.dataset.tab && connected) {
+      if (modern) view.runId = view.agentId = "";
       return navigate({ screen: btn.dataset.tab, tab: btn.dataset.tab, origin: btn.dataset.tab });
     }
     if (btn.dataset.agent) {
@@ -1000,16 +1244,39 @@
         .then(() => { if (activeGeneration === generation) render(); })
         .catch((error) => {
           if (activeGeneration !== generation) return;
-          pollError = error instanceof Error ? error.message : String(error);
+          pollError = pollMessage(error);
           render({ force: true });
         });
       return;
     }
     if (btn.dataset.approval) return openApproval(btn.dataset.approval);
     switch (btn.dataset.act) {
+      case "cellularTest":
+      case "relay":
+        if (switchingRoute) break;
+        switchingRoute = true;
+        btn.disabled = true;
+        bridge(btn.dataset.act, {enabled:btn.dataset.act === "relay" ? !useRelay : !cellularTest}).then(result => {
+          if ("useRelay" in result) useRelay = result.useRelay;
+          cellularTest = !!result.cellularTest;
+          route = "";
+          pollError = mutationError = "";
+          generation++;
+          pollInFlight = false;
+          render();
+          return poll();
+        }).catch(error => { mutationError = error.message; render(); }).finally(() => { switchingRoute = false; });
+        break;
+      case "nearby":
       case "pair":
+      case "manual":
       case "connect":
         handleConnect(btn.dataset.act).catch(() => {});
+        break;
+      case "retry":
+        btn.disabled = true;
+        btn.textContent = "Checking…";
+        (connected || mode === "paired" ? poll() : boot()).catch(() => {});
         break;
       case "disconnect":
         handleDisconnect().catch(() => {});
@@ -1056,10 +1323,24 @@
     }
   });
 
+  // The keyboard can resize the scroll area after the viewport event. Only scroll the conversation.
+  function revealReply() {
+    const form = document.activeElement?.closest('form[data-form="continue"], form[data-form="reply"]');
+    if (form && main.contains(form) && form.offsetHeight <= main.clientHeight) {
+      const area = main.getBoundingClientRect();
+      const reply = form.getBoundingClientRect();
+      if (reply.bottom > area.bottom) main.scrollTop += Math.ceil(reply.bottom - area.bottom);
+      else if (reply.top < area.top) main.scrollTop -= Math.ceil(area.top - reply.top);
+    }
+  }
+  main.addEventListener("focusin", revealReply);
+  new ResizeObserver(revealReply).observe(main);
+
   root.addEventListener("input", (event) => {
     const key = event.target.dataset?.draft;
     if (!key) return;
     drafts[key] = event.target.value;
+    rememberDraft(key);
     const button = event.target.form?.querySelector('[data-act="send"]');
     if (button) button.disabled = sendDisabled(key, button.form?.dataset.form);
   });
@@ -1085,6 +1366,7 @@
       poll().catch(() => {});
       return;
     }
+    flushDraft();
     stopPoll();
   });
 

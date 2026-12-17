@@ -60,20 +60,29 @@ pub(super) fn local(headers: &HeaderMap, address: SocketAddr) -> bool {
 }
 
 /// Existing installations enter their workspace; a fresh or incomplete desktop setup resumes here.
-pub(super) fn landing(app: &App, headers: &HeaderMap, address: SocketAddr) -> bool {
-    if !local(headers, address) {
-        return false;
-    }
-    let db = app.lock();
-    match checkpoint(&db) {
-        Ok(Some(p)) => p.run_state.as_deref() != Some("completed") || !p.has_answer,
-        Ok(None) => db
-            .query_row("SELECT NOT EXISTS(SELECT 1 FROM agent_profiles)", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+pub(super) async fn needs_setup(app: &App) -> bool {
+    let agent = {
+        let db = app.lock();
+        match checkpoint(&db) {
+            Ok(Some(p)) if p.has_agent && engine_ready(&db) => p.agent,
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                return db
+                    .query_row("SELECT NOT EXISTS(SELECT 1 FROM agent_profiles)", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(false);
+            }
+            Err(_) => return false,
+        }
+    };
+    !api::call(app, Call::AgentProfile(&agent), None)
+        .await
+        .is_ok_and(|data| {
+            plan_on_this_mac(&data["profile"])
+                && data["harnessInstallation"]["state"] == "ready"
+                && data["workerAccess"]["state"] == "connected"
+        })
 }
 
 fn guarded(app: &App, headers: &HeaderMap, address: SocketAddr) -> Option<Session> {
@@ -112,12 +121,39 @@ pub async fn get(
     let Some(session) = guarded(&app, &headers, addr) else {
         return html::forbidden("Open setup in the desktop app on the coordinator computer.");
     };
+    if query.contains_key("resume") && !needs_setup(&app).await {
+        return Redirect::to("/ui/jobs?welcome=1").into_response();
+    }
     let (body, refresh) = match content(&app, &session).await {
         Ok(result) => result,
         Err(e) => (format!("<p>{}</p>", html::esc(&e.to_string())), false),
     };
+    let auto = if refresh || query.contains_key("resume") {
+        "true"
+    } else {
+        "false"
+    };
+    let existing = checkpoint(&app.lock())
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.has_agent);
+    let title = if existing {
+        "Your workspace"
+    } else {
+        "Set up this Mac"
+    };
+    let draft = if existing {
+        "Draft a message"
+    } else {
+        "Draft your first message"
+    };
     let body = format!(
-        r#"<section class="panel"><h1>Set up this Mac</h1>{body}<p><a href="{PAGE}">Check again</a> · <a href="/ui/agents">Open workspace</a></p></section>"#
+        r#"<section class="panel setup"><h1>{title}</h1>
+        <div class="stack card" data-setup="{auto}">{body}</div>
+        <label>{draft}<textarea data-first rows="3" maxlength="20000" placeholder="What would you like help with?"></textarea></label>
+        <p class="muted">You’ll review your message in Chats before sending it.</p>
+        <p><a href="{PAGE}?resume=1">Check again</a> · <a href="/ui/jobs?welcome=1">Open chats</a></p>
+        <script defer src="/assets/setup.js"></script></section>"#
     );
     html::page(Page {
         title: "Set up",
@@ -126,7 +162,7 @@ pub async fn get(
         notice: auth::notice_from_query(&query),
         session,
         body,
-        refresh: refresh.then_some(3),
+        refresh: None,
     })
     .into_response()
 }
@@ -134,30 +170,51 @@ pub async fn get(
 async fn content(app: &App, session: &Session) -> Result<(String, bool)> {
     let (ready, point, engine_job) = {
         let db = app.lock();
-        let job: Option<String> = db.query_row(
-            "SELECT state FROM native_onboarding WHERE id=1 AND action='start-container-engine'",
-            [],
-            |r| r.get(0),
-        ).optional()?;
+        let job = db
+            .query_row(
+                "SELECT state, unixepoch(updated_at) > unixepoch('now') - 90
+                 FROM native_onboarding WHERE id=1 AND action='start-container-engine'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
         (engine_ready(&db), checkpoint(&db)?, job)
     };
     let mut body = String::new();
     let mut refresh = false;
     if !ready {
+        if std::env::var("OPEN_HARNESS_MANAGED_ENGINE").as_deref() == Ok("colima") {
+            body.push_str("<h2>Getting your workspace ready</h2><p>Connecting to your private workspace on this Mac. If startup was interrupted, you can retry below.</p>");
+            if !matches!(
+                engine_job.as_ref().map(|(state, _)| state.as_str()),
+                Some("running")
+            ) {
+                body.push_str(&button(session, "engine", "Retry connection"));
+            }
+            return Ok((body, true));
+        }
         if cfg!(target_os = "macos") && !std::path::Path::new("/Applications/Docker.app").is_dir() {
             body.push_str(r#"<h2>Install Docker Desktop</h2><p>Open Harness needs a running container engine. <a href="https://www.docker.com/products/docker-desktop/" target="_blank" rel="noopener">Download Docker Desktop</a>, drag it into Applications, and open it. If you already use another Docker-compatible engine, start it instead.</p>"#);
             return Ok((body, true));
         }
         body.push_str("<h2>Start the container engine</h2><p>Open Harness uses Docker to run Codex on this computer.</p>");
-        match engine_job.as_deref() {
+        match engine_job.as_ref().map(|(state, _)| state.as_str()) {
             Some("running") => {
                 body.push_str("<p>Starting the container engine…</p>");
-                refresh = true;
             }
             Some("succeeded") => {
-                body.push_str("<p>Waiting for Docker to report that its engine is running.</p>");
+                refresh = engine_job.is_some_and(|(_, recent)| recent);
+                if refresh {
+                    body.push_str(
+                        "<p>Waiting for Docker to report that its engine is running.</p>",
+                    );
+                } else {
+                    body.push_str("<p>Docker is still unavailable. We’ll keep checking while you finish setup.</p>");
+                }
+                if cfg!(target_os = "macos") {
+                    body.push_str("<p>Check Docker Desktop for a separate setup window or permission prompt. If you use another Docker-compatible engine, start it and check your active Docker context.</p>");
+                }
                 body.push_str(&button(session, "engine", "Open Docker again"));
-                refresh = true;
             }
             Some("failed") => {
                 body.push_str("<p>Open Docker Desktop and wait for the engine to start, then check again.</p>");
@@ -165,12 +222,11 @@ async fn content(app: &App, session: &Session) -> Result<(String, bool)> {
             }
             _ => body.push_str(&button(session, "engine", "Start Docker")),
         }
-        return Ok((body, refresh));
+        return Ok((body, true));
     }
-    body.push_str("<p>Container engine connected.</p>");
     let Some(point) = point.filter(|p| p.has_agent) else {
-        body.push_str("<h2>Create your first Codex agent</h2><p>Your assistant runs on this computer and uses your ChatGPT plan after you sign in. Creating it starts the Codex download.</p>");
-        body.push_str(&button(session, "create", "Create assistant"));
+        body.push_str("<h2>Meet your assistant</h2><p>Sign in through your browser to use your ChatGPT plan. We’ll download Codex and prepare a private workspace on this Mac. Allow about 900 MB of disk space for the runtime. The download varies with existing files.</p>");
+        body.push_str(&button(session, "start", "Continue with ChatGPT"));
         return Ok((body, false));
     };
     let data = api::call(app, Call::AgentProfile(&point.agent), None)
@@ -206,9 +262,9 @@ async fn content(app: &App, session: &Session) -> Result<(String, bool)> {
             refresh = true;
         } else {
             if point.login == "failed" || point.login == "interrupted" {
-                body.push_str("<p>The sign-in did not finish. Check your internet connection and start a new sign-in.</p>");
+                body.push_str("<p>Sign-in expired or was interrupted. Your assistant is saved. Sign in again to continue.</p>");
             }
-            body.push_str(&button(session, "login", "Connect ChatGPT"));
+            body.push_str(&button(session, "login", "Sign in again"));
         }
         return Ok((body, refresh));
     }
@@ -216,6 +272,7 @@ async fn content(app: &App, session: &Session) -> Result<(String, bool)> {
     if install["state"] != "ready" {
         return Ok((body, refresh));
     }
+    body.push_str(r#"<h2>Ready to chat</h2><p><a class="primary" href="/ui/jobs?welcome=1">Open Chats</a></p><details><summary>Help and diagnostics</summary>"#);
     if let Some(run) = &point.run {
         body.push_str(&format!(
             r#"<p><a href="/ui/jobs/{}">Open test conversation</a></p>"#,
@@ -233,6 +290,7 @@ async fn content(app: &App, session: &Session) -> Result<(String, bool)> {
             body.push_str(&button(session,"test","Send test message"));
         }
     }
+    body.push_str("</details>");
     Ok((body, refresh))
 }
 
@@ -257,6 +315,9 @@ pub async fn action(
         return html::forbidden("Reload the setup page and try again.");
     }
     match apply(&app, &form.step).await {
+        Ok(()) if matches!(form.step.as_str(), "start" | "login" | "install" | "engine") => {
+            Redirect::to("/ui/setup?resume=1").into_response()
+        }
         Ok(()) => Redirect::to(PAGE).into_response(),
         Err(error) => Redirect::to(&auth::flash_err(PAGE, &error.to_string())).into_response(),
     }
@@ -277,7 +338,7 @@ async fn apply(app: &App, step: &str) -> Result<()> {
         engine_ready(&app.lock()),
         "Start the container engine and check again."
     );
-    if step == "create" {
+    if matches!(step, "create" | "start") {
         let point = {
             let db = app.lock();
             db.execute(
@@ -302,7 +363,9 @@ async fn apply(app: &App, step: &str) -> Result<()> {
                 );
             }
         }
-        return Ok(());
+        if step == "create" {
+            return Ok(());
+        }
     }
     let point = checkpoint(&app.lock())?
         .filter(|p| p.has_agent)
@@ -320,7 +383,7 @@ async fn apply(app: &App, step: &str) -> Result<()> {
                 .await
                 .map_err(anyhow::Error::msg)?;
         }
-        "login" => {
+        "login" | "start" => {
             if profile["workerAccess"]["state"] == "connected" {
                 return Ok(());
             }

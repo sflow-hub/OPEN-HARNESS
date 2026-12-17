@@ -5,9 +5,14 @@ GENERATE_INFOPLIST_FILE = NO
 CODE_SIGN_STYLE = Automatic
 TARGETED_DEVICE_FAMILY = 1
 SUPPORTED_PLATFORMS = iphoneos
+SUPPORTED_PLATFORMS[config=Debug] = iphoneos iphonesimulator
 SUPPORTS_MACCATALYST = NO
 CLANG_ENABLE_MODULES = YES
-OTHER_LDFLAGS = $(inherited) -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -framework QuartzCore -framework CoreMedia -framework Foundation -framework UIKit -framework WebKit -framework CoreGraphics
+OTHER_LDFLAGS = $(inherited) -lopen_harness_ios -lresolv -framework CoreFoundation -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -framework QuartzCore -framework CoreMedia -framework Foundation -framework UIKit -framework WebKit -framework CoreGraphics
 
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
-CURRENT_PROJECT_VERSION = 3
+CURRENT_PROJECT_VERSION = 13
+OH_LINK_TARGET = aarch64-apple-ios
+OH_LINK_TARGET[sdk=iphonesimulator*] = aarch64-apple-ios-sim
+LIBRARY_SEARCH_PATHS = $(inherited) "$(SRCROOT)/../target/$(OH_LINK_TARGET)/release"
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64

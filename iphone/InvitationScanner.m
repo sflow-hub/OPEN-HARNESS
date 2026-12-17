@@ -14,7 +14,7 @@
     self.camera = dispatch_queue_create("org.openharness.camera", DISPATCH_QUEUE_SERIAL);
     self.view.backgroundColor = UIColor.blackColor;
     UILabel *label = [UILabel new];
-    label.text = @"Scan the QR code in desktop Remote Access.";
+    label.text = @"Scan the QR code under Devices on your Mac.";
     label.numberOfLines = 0;
     label.textAlignment = NSTextAlignmentCenter;
     label.textColor = UIColor.whiteColor;
@@ -108,25 +108,42 @@
     [self complete:nil];
 }
 - (void)enterCode {
+    [InvitationScanner enterCodeFrom:self completion:^(NSString *code) {
+      if (code) [self complete:code];
+    }];
+}
++ (void)enterCodeFrom:(UIViewController *)presenter completion:(void (^)(NSString *))completion {
     UIAlertController *form =
         [UIAlertController alertControllerWithTitle:@"Desktop pairing code"
-                                            message:@"Paste the invitation shown under the QR code."
+                                            message:@"On your Mac, open Devices → Advanced · Tailscale. Choose Pair a phone, then Pair manually. Paste the invitation here."
                                      preferredStyle:UIAlertControllerStyleAlert];
     [form addTextFieldWithConfigurationHandler:^(UITextField *field) {
+      field.accessibilityLabel = @"Pairing invitation";
+      field.placeholder = @"Paste invitation";
+      field.secureTextEntry = YES;
       field.autocorrectionType = UITextAutocorrectionTypeNo;
       field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+      field.smartQuotesType = UITextSmartQuotesTypeNo;
+      field.smartDashesType = UITextSmartDashesTypeNo;
     }];
     __weak UIAlertController *weakForm = form;
-    [form addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [form addAction:[UIAlertAction actionWithTitle:@"Pair"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *a) {
-                                             NSString *code = weakForm.textFields.firstObject.text;
-                                             dispatch_async(dispatch_get_main_queue(), ^{
-                                               [self complete:code];
-                                             });
-                                           }]];
-    [self presentViewController:form animated:YES completion:nil];
+    [form addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+      completion(nil);
+    }]];
+    UIAlertAction *pair = [UIAlertAction actionWithTitle:@"Pair" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+      NSString *code = weakForm.textFields.firstObject.text;
+      weakForm.textFields.firstObject.text = @"";
+      dispatch_async(dispatch_get_main_queue(), ^{
+        completion(code);
+      });
+    }];
+    pair.enabled = NO;
+    [form addAction:pair];
+    [form.textFields.firstObject addAction:[UIAction actionWithHandler:^(UIAction *action) {
+      NSString *text = weakForm.textFields.firstObject.text;
+      pair.enabled = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+    }] forControlEvents:UIControlEventEditingChanged];
+    [presenter presentViewController:form animated:YES completion:nil];
 }
 - (void)captureOutput:(AVCaptureOutput *)output
     didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)objects
