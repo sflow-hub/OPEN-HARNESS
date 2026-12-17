@@ -70,7 +70,8 @@ async function start(hooked = false): Promise<Service> {
     let stderr = "", stdout = "";
     owned.stderr?.on("data", chunk => { stderr += String(chunk); });
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => finish(new Error(`Coordinator readiness timed out.\n${stderr}`)), 10_000);
+      // Cold tsx startup on a busy Windows runner can exceed the HTTP request timeout.
+      const timer = setTimeout(() => finish(new Error(`Coordinator readiness timed out.\n${stderr}`)), 30_000);
       const finish = (error?: Error) => { clearTimeout(timer); owned.removeListener("exit", exited); owned.removeListener("error", failed); owned.stdout?.removeListener("data", output); if (error) reject(error); else resolve(); };
       const exited = (code: number | null, signal: string | null) => finish(new Error(`Coordinator exited early (code=${code}, signal=${signal}).\n${stderr}`));
       const failed = (error: Error) => finish(error);
