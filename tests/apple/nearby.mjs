@@ -17,6 +17,7 @@ async function nearby(browser, device) {
   const delayEvents = new Promise(resolve=>{releaseEvents=resolve;});
   let state="new", draft={}, handoff="first", opened=0, calls=0;
   let useRelay=false, cellularTest=false;
+  const creates=[], receipts=[];
   function session() {
     return state==="new" ? {canFind:true,canEnterCode:true,mode:"https"} :
       {canFind:true,mode:"paired",state,nearby:true,host:"Test Mac",fingerprint:"demo",approvals:0,
@@ -34,12 +35,15 @@ async function nearby(browser, device) {
       case "machines":return {machines:[]};
       case "runs":return {runs:[...turns].reverse()};
       case "create":{
+        creates.push(msg);
+        if (msg.prompt==="Check refusal") return {rejected:"Please review the latest reply."};
         assert.equal(msg.replyToRunId,"second");
         await delayCreate;
         const queued={...second,id:"third",prompt:msg.prompt,result:"",state:"queued"};
         turns.push(queued);
-        return queued;
+        return {...queued,deliveryReceipt:"receipt-3"};
       }
+      case "received":receipts.push(msg.requestId);return {ok:true};
       case "events":
         if(msg.id==="third") await delayEvents;
         const events=streaming && msg.id==="third" && !msg.after
@@ -83,11 +87,21 @@ async function nearby(browser, device) {
   assert.ok(await button("Sending…").isDisabled());
   assert.equal(await input.isEditable(),false,"Edits to text in flight would be lost on receipt");
   const browseWhileSending = device === "iPhone 13";
-  if (browseWhileSending) await button("Devices").click();
+  if (browseWhileSending) {
+    await button("Devices").click();
+    await button("Use encrypted relay").click();
+    await button("Test cellular").click();
+    await page.getByText(/Cellular verified/).waitFor();
+  }
   releaseCreate();
   if (browseWhileSending) {
     await nextPoll();
     await page.getByText(/Chats only/).waitFor();
+    assert.deepEqual(receipts,["receipt-3"],"A route switch must preserve the in-flight receipt");
+    assert.deepEqual(draft,{},"A delivered message must not return as a draft");
+    await button("End cellular test").click();
+    await button("Turn off relay").click();
+    await button("Use encrypted relay").waitFor();
     releaseEvents();
     await page.getByRole("navigation").getByRole("button",{name:"Chats"}).click();
     await page.locator('[data-run="third"]').click();
@@ -122,6 +136,8 @@ async function nearby(browser, device) {
   assert.equal(await progress.count(),0);
   assert.equal(await page.getByText("Three",{exact:true}).count(),1);
   assert.equal(await page.locator(".hr-me").count(),3,"The server response replaces the pending reply once");
+  assert.equal(creates.length,1);
+  assert.deepEqual(receipts,["receipt-3"]);
   await input.fill("Unsent phone reply");
   await page.getByRole("navigation").getByRole("button",{name:"Chats"}).click();
   assert.equal(await page.locator("[data-run]").count(),1);
@@ -152,6 +168,17 @@ async function nearby(browser, device) {
   turns.push({...second,id:"sixth",prompt:"Another Mac update",result:"Six"});
   await page.getByText("Six",{exact:true}).waitFor();
   assert.equal(await page.locator("main").evaluate(el=>el.scrollTop),120,"Keep the reader's place in history");
+  await input.fill("Check refusal");
+  await button("Send reply").click();
+  await page.getByText("Please review the latest reply.").waitFor();
+  assert.ok(await input.isEditable());
+  assert.equal(await input.inputValue(),"Check refusal");
+  assert.deepEqual(draft,{key:"reply-sixth",text:"Check refusal"});
+  turns.push({...second,id:"seventh",prompt:"Mac after a refusal",result:"Seven"});
+  await page.getByText("Seven",{exact:true}).waitFor();
+  assert.equal(await input.inputValue(),"Check refusal");
+  assert.equal(creates.length,2,"A refused draft must not be submitted automatically");
+  assert.deepEqual(receipts,["receipt-3"]);
   await input.fill("");
   await button("Approvals").click();
   await page.getByText(/Review requests on your Mac/).waitFor();

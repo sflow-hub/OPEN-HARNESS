@@ -264,6 +264,24 @@ int main(void) {
         NSString *local=desktop;
         desktop=[desktop stringByAppendingFormat:@"|%@",relayURL];
         check([session(p)[@"useRelay"] boolValue] && !testingCellular,@"automatic relay enabled");
+        NSDictionary *replyMessage=@{@"action":@"create", @"agentId":@"agent", @"prompt":@"Continue", @"replyToRunId":@"original"};
+        for (NSNumber *cellular in @[@YES,@NO]) {
+            ambiguous=YES;
+            call(p,replyMessage,@"unconfirmed");
+            NSDictionary *attempt=requests.lastObject;
+            ambiguous=NO;
+            call(p,@{@"action":@"cellularTest",@"enabled":cellular},nil);
+            check([session(p)[@"connected"] boolValue] && testingCellular==cellular.boolValue,@"switched transport after lost response");
+            NSDictionary *accepted=call(p,replyMessage,nil);
+            check([requests.lastObject isEqual:attempt] && [accepted[@"deliveryReceipt"] isEqual:attempt[@"requestId"]],
+                  @"a retry across transports preserves the entire request and receipt");
+            call(p,@{@"action":@"received",@"requestId":accepted[@"deliveryReceipt"]},nil);
+            check(![saved()[@"receipts"] count],@"confirmed reply cleared its receipt");
+        }
+        reject=YES;
+        check([call(p,replyMessage,nil)[@"rejected"] isEqual:@"Scoped fixture conflict."] && ![saved()[@"receipts"] count],
+              @"a rejected reply can be edited and sent to a newer turn");
+        reject=NO;
         call(p,startTest,nil);
         status=session(p);
         check([status[@"cellularTest"] boolValue] && [status[@"route"] isEqual:@"cellular"],@"test uses separate transport");

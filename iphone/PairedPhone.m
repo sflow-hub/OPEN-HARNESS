@@ -452,6 +452,12 @@ static BOOL validOrigin(id raw) {
                     reply(nil, @"Unlock the phone and retry the same request to confirm delivery.");
                     return;
                 }
+                // A definitive rejection releases the draft's original reply target.
+                if ([action isEqual:@"create"] && req[@"replyToRunId"]) {
+                    NSString *reason = [frame[@"error"] isKindOfClass:NSString.class] ? frame[@"error"] : nil;
+                    reply(@{@"rejected" : reason.length ? reason : @"The Mac declined this reply."}, nil);
+                    return;
+                }
             }
             if (![frame[@"ok"] isEqual:@YES] || ![frame[@"value"] isKindOfClass:NSDictionary.class]) {
                 reply(nil, [frame[@"error"] isKindOfClass:NSString.class]

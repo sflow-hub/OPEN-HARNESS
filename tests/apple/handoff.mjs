@@ -82,13 +82,24 @@ async function main() {
 
     const mobile = await browser.newPage(devices["iPhone 13"]);
     let savedDraft = {};
+    const pending = new Map(), attempts = [], acknowledged = [];
     await mobile.exposeFunction("mobileBridge", async message => {
-      if (message.action === "received") return {};
+      if (message.action === "received") { acknowledged.push(message.requestId); return {}; }
       if (message.action === "draft") { savedDraft = message.value; return {}; }
-      if (message.action === "create") message.requestId = randomUUID();
+      if (message.action === "create") {
+        // Like PairedPhone, only reuse an ID for the exact original request.
+        const key = JSON.stringify(message);
+        if (!pending.has(key)) pending.set(key,randomUUID());
+        message.requestId = pending.get(key);
+        attempts.push(message);
+      }
       const reply = await phoneCall(message);
       assert.equal(reply.status, 200, message.action);
-      return message.action === "session" ? {...reply.body.value, mode:"paired",host:"Acceptance Mac",draft:savedDraft} : reply.body.value;
+      if (message.action === "create") {
+        if (attempts.length===1) throw Error("Delivery is unconfirmed. Retry the same request to check its receipt.");
+        return {...reply.body.value,deliveryReceipt:message.requestId};
+      }
+      return message.action === "session" ? {...reply.body.value, mode:"paired",canFind:true,host:"Acceptance Mac",draft:savedDraft} : reply.body.value;
     });
     await mobile.addInitScript(() => Object.defineProperty(window,"webkit",{value:{
       messageHandlers:{harness:{postMessage:message=>window.mobileBridge(message)}}}}));
@@ -112,9 +123,26 @@ async function main() {
     await stale.route(base + original, route => route.request().resourceType() === "fetch" ? route.abort() : route.continue());
     await stale.getByLabel("Reply", {exact:true}).fill("Draft from a stale window");
     await mobile.getByRole("button",{name:"Send reply",exact:true}).click();
+    await mobile.getByText(/Delivery is unconfirmed/).waitFor();
     await mobile.locator(".hr-timeline").getByText("Phone reply test",{exact:true}).waitFor({ timeout: 14000 });
     await desktop.locator("article").getByText("Phone reply test",{exact:true}).waitFor({ timeout: 14000 });
     assert.equal(await desktop.locator("article").count(),2);
+    await mobile.getByRole("button",{name:"Send reply",exact:true}).waitFor({timeout:14000});
+    await mobile.reload();
+    await mobile.locator(".hr-timeline").getByText("Phone reply test",{exact:true}).waitFor();
+    assert.equal(await mobile.locator("textarea").inputValue(),"Phone reply test");
+    assert.equal(attempts.length,1,"Reopening must not submit a draft");
+    await mobile.getByRole("button",{name:"Send reply",exact:true}).click();
+    await mobile.getByRole("button",{name:"Send reply",exact:true}).waitFor({timeout:14000});
+    assert.deepEqual(attempts[1],attempts[0],"Retry must keep the original parent and receipt ID across reload");
+    assert.deepEqual(acknowledged,[attempts[0].requestId]);
+    assert.equal(await mobile.locator("textarea").inputValue(),"");
+    assert.equal(await mobile.locator(".hr-me").count(),2);
+    const check = new DatabaseSync(join(state,"state.db"), {readOnly:true});
+    assert.equal(check.prepare("SELECT count(*) AS n FROM runs WHERE prompt=?").get("Phone reply test").n,1);
+    assert.equal(check.prepare("SELECT count(*) AS n FROM phone_receipts WHERE operation='create'").get().n,1);
+    check.close();
+    console.log("Passed loss of a committed reply receipt, phone reload and explicit retry without a duplicate.");
 
     await historyTab.waitForFunction(old => document.querySelector(".chats a")?.getAttribute("href") !== old, original, {timeout:9000});
     assert.equal(await historyTab.locator(".chats a").count(),1);

@@ -5695,3 +5695,11 @@ Mac build 16 and a paired iPhone 13 completed seven turns in two conversations u
 On iPhone build 14, a Mac reply arrived while the phone editor had focus. Send became available again, but the visible conversation stayed out of date until the keyboard closed. On build 15, the same test through iPhone Mirroring showed the Mac update and the answer above the active editor. Send stayed disabled while the turn ran. The draft remained intact and its follow-up used the revised answer.
 
 The two-minute cellular test required a cellular interface for the relay and excluded Wi-Fi on that connection. Both tests returned automatically to the direct encrypted route. Reopening the conversation after the switch showed the same history. The phone stayed near the Mac for Mirroring. This check did not exercise travel between cell towers or Tailscale.
+
+## Wi-Fi and cellular during live replies — December 17, 2026
+
+A paired iPhone 13 sent four prompts in one live ChatGPT conversation with Mac build 16. The phone switched from the direct Wi-Fi connection to the encrypted cellular relay and back on build 15, then repeated both switches on build 16 after streaming began. The phone required a cellular path and excluded Wi-Fi for the relay. Wi-Fi stayed enabled for iPhone Mirroring. This covered app-level switching near the Mac, without testing loss of radio coverage.
+
+Both screens showed the same running totals of 61, 45, 93 and 43. Each prompt had one coordinator run, one phone receipt and one completion. Concatenating the 356 streamed text fragments in sequence reproduced the four saved answers exactly. All 40 numbered steps were present once. The updated app retained the pairing, and the automatic renewal snapshot matched build 16.
+
+Separate local tests delayed a confirmation across a route change and dropped a confirmation after the coordinator committed a reply. Before the fixes the first test lost the acknowledgement and the second created a duplicate on retry. After the fixes, reopening and retrying the unchanged draft used the original request ID and returned one stored run. The rejection test preserved an editable draft. The fault tests used WebKit fixtures, a disposable coordinator with a mock worker, and the native phone client with isolated storage and transport.

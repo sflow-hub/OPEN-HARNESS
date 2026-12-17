@@ -25,8 +25,10 @@
   };
 
   const drafts = Object.create(null);
+  const pendingReplies = new Map();
   const reads = new Map();
-  let generation = 0;
+  // Route changes invalidate reads. Writes still belong to the same paired Mac.
+  let readGeneration = 0, pairingGeneration = 0;
   const eventCache = new Map();
   const eventCursors = new Map();
   const pendingApprovals = new Map();
@@ -92,7 +94,7 @@
   }
 
   function mutationsDisabled() {
-    return !connected || Boolean(pollError) || (cellularTest && route !== "cellular") || Boolean(sendingKey) || steering || deciding;
+    return !connected || switchingRoute || Boolean(pollError) || (cellularTest && route !== "cellular") || Boolean(sendingKey) || steering || deciding;
   }
 
   async function bridge(action, args = {}) {
@@ -244,20 +246,22 @@
 
   function fetchEvents(runId) {
     if (reads.has(runId)) return reads.get(runId);
-    const activeGeneration = generation;
-    const read = readEventPages(runId, activeGeneration).finally(() => {
+    const activeRead = readGeneration;
+    const read = readEventPages(runId, activeRead).catch(error => {
+      if (activeRead === readGeneration) throw error;
+    }).finally(() => {
       if (reads.get(runId) === read) reads.delete(runId);
     });
     reads.set(runId, read);
     return read;
   }
 
-  async function readEventPages(runId, activeGeneration) {
+  async function readEventPages(runId, activeRead) {
     let after = eventCursors.get(runId) || 0;
     let collected = eventCache.get(runId) || [];
     while (true) {
       const page = await bridge("events", { id: runId, after });
-      if (activeGeneration !== generation) return;
+      if (activeRead !== readGeneration) return;
       const batch = Array.isArray(page.events) ? page.events : [];
       collected = mergeEvents(collected, batch);
       if (batch.length) {
@@ -498,8 +502,8 @@
       <div class="hr-stack">${useRelay ? `<p>${cellularTest
         ? (route === "cellular" && !pollError ? "Cellular verified. " : "") + "The test ends automatically after two minutes. You can keep chatting."
         : "Test over cellular for two minutes without changing Wi-Fi settings."}</p>
-      ${makeButton("cellularTest", cellularTest ? "End cellular test" : "Test cellular")}` : ""}
-      ${cellularTest ? "" : makeButton("relay", useRelay ? "Turn off relay" : "Use encrypted relay","hr-btn hr-outline")}</div>` : "<p>Enable the optional encrypted relay in Devices on your Mac to connect over cellular.</p>"}</section>` : ""}
+      ${makeButton("cellularTest", cellularTest ? "End cellular test" : "Test cellular", "hr-btn", switchingRoute)}` : ""}
+      ${cellularTest ? "" : makeButton("relay", useRelay ? "Turn off relay" : "Use encrypted relay","hr-btn hr-outline",switchingRoute)}</div>` : "<p>Enable the optional encrypted relay in Devices on your Mac to connect over cellular.</p>"}</section>` : ""}
       <details><summary>Advanced</summary>${makeButton("connection","Connection details","hr-btn hr-outline")}</details>
       <div class="hr-stack"><p>Forgetting this Mac clears this connection and unsent drafts.</p>${makeButton("disconnect",mode==="paired" ? "Forget Mac" : "Disconnect","hr-btn hr-outline")}</div>`;
   }
@@ -526,9 +530,11 @@
     clearTimeout(draftTimer);
     draftTimer = null;
     const key = savedKey;
-    const current = generation;
-    bridge("draft", {value: drafts[key] ? {key, text:drafts[key]} : {}}).catch(() => {
-      if (current === generation) { mutationError = "Your draft couldn’t be saved. Keep the app open."; render(); }
+    const current = pairingGeneration;
+    const value = drafts[key] ? {key, text:drafts[key]} : {};
+    if (drafts[key] && pendingReplies.has(key)) value.replyToRunId = pendingReplies.get(key);
+    bridge("draft", {value}).catch(() => {
+      if (current === pairingGeneration) { mutationError = "Your draft couldn’t be saved. Keep the app open."; render(); }
     });
   }
 
@@ -550,6 +556,10 @@
       if (drafts[old] && !drafts[next]) {
         drafts[next] = drafts[old];
         delete drafts[old];
+        if (pendingReplies.has(old)) {
+          pendingReplies.set(next, pendingReplies.get(old));
+          pendingReplies.delete(old);
+        }
         if (savedKey === old) rememberDraft(next);
       }
       if (view.screen !== "run" || view.runId !== id) continue;
@@ -574,6 +584,9 @@
     if (reply) {
       savedKey = "reply-" + run.id;
       drafts[savedKey] = text;
+      if (typeof session.draft.replyToRunId === "string" && session.draft.replyToRunId) {
+        pendingReplies.set(savedKey, session.draft.replyToRunId);
+      }
       if (savedKey !== key) rememberDraft(savedKey);
     }
     Object.assign(view, {screen:"run", runId:run.id, agentId:run.agent_id, origin:"activity",tab:"activity"});
@@ -679,7 +692,8 @@
 
     const lines = timeline(run.id);
     const replyKey = `reply-${run.id}`;
-    const canSteer = connected && allowed(run, "canSteer") && (run.state === "running" || run.state === "waiting_input");
+    const unconfirmed = pendingReplies.has(replyKey);
+    const canSteer = connected && !unconfirmed && allowed(run, "canSteer") && (run.state === "running" || run.state === "waiting_input");
     const canApprove = connected && allowed(run, "canDecide") && run.state === "waiting_approval" && [...pendingApprovals.values()].some(item => item.runId === run.id);
     const where =
       view.origin === "agent"
@@ -709,6 +723,7 @@
       ${!canApproveOnPhone && run.state==="waiting_approval" ? banner("Review this request on the Mac.") : ""}
       ${canApprove ? `<div class="hr-actions">${makeButton("open-approval", `Review request ${icon("chev")}`, "hr-btn", mutationsDisabled())}</div>` : ""}
       <section class="hr-section">${thread}${progress}</section>
+      ${unconfirmed && !sendingKey && !mutationError ? banner("Delivery is unconfirmed. Retry the same reply to check delivery. Changes count as a new message.") : ""}
       ${modern ? syncBanners() : ""}`;
     if (transcriptOnly) return conversation;
     return `<div data-conversation>${conversation}</div>
@@ -938,6 +953,19 @@
     return mutationsDisabled() || (formKind === "continue" && !terminalStates.has(runById(view.runId)?.state)) || (formKind === "reply" && (awaiting.has(view.runId) || !allowed(runById(view.runId), "canSteer") || !["running", "waiting_input"].includes(runById(view.runId)?.state))) || !(drafts[draftKey] || "").trim();
   }
 
+  function resetReads() {
+    readGeneration++;
+    reads.clear();
+    pollInFlight = false;
+  }
+
+  function resetPairing() {
+    resetReads();
+    pairingGeneration++;
+    sendingKey = "";
+    steering = deciding = switchingRoute = false;
+  }
+
   function clearIdentityState() {
     clearTimeout(draftTimer);
     draftTimer = lastSeen = null;
@@ -948,8 +976,8 @@
     eventCache.clear();
     eventCursors.clear();
     pendingApprovals.clear();
+    pendingReplies.clear();
     awaiting.clear();
-    reads.clear();
     for (const key of Object.keys(drafts)) delete drafts[key];
     returnFromConnection = null;
     view.agentId = "";
@@ -959,9 +987,9 @@
   }
 
   async function refreshLists() {
-    const activeGeneration = generation;
+    const activeRead = readGeneration;
     const [agentPage, runPage, machinePage] = await Promise.all([bridge("agents"), bridge("runs"), mode === "paired" ? bridge("machines") : null]);
-    if (activeGeneration !== generation) return;
+    if (activeRead !== readGeneration) return;
     machines = Array.isArray(machinePage?.machines) ? machinePage.machines : [];
     agents = Array.isArray(agentPage.agents) ? agentPage.agents : [];
     const previous = runs;
@@ -978,13 +1006,13 @@
 
   async function poll() {
     if ((!connected && mode !== "paired") || document.visibilityState !== "visible" || pollInFlight) return;
-    const activeGeneration = generation;
+    const activeRead = readGeneration;
     pollInFlight = true;
     try {
       let transfer;
       if (mode === "paired") {
         const session = await bridge("session");
-        if (activeGeneration !== generation) return;
+        if (activeRead !== readGeneration) return;
         // A transport outage is recoverable. Only keep the current view for the same saved pairing.
         if (connected && session.mode === "paired" && session.state === "offline" &&
             host && session.host === host && fingerprint && session.fingerprint === fingerprint) {
@@ -998,12 +1026,12 @@
         if (nearby && session.handoff) transfer = session;
       }
       await refreshLists();
-      if (transfer && activeGeneration === generation && !captureFieldFocus() && !drafts[savedKey] && !sendingKey && !steering && view.screen !== "approval") await resumeChat(transfer);
-      if (activeGeneration === generation) pollError = "";
+      if (transfer && activeRead === readGeneration && !captureFieldFocus() && !drafts[savedKey] && !sendingKey && !steering && view.screen !== "approval") await resumeChat(transfer);
+      if (activeRead === readGeneration) pollError = "";
     } catch (error) {
-      if (activeGeneration === generation) pollError = pollMessage(error);
+      if (activeRead === readGeneration) pollError = pollMessage(error);
     } finally {
-      if (activeGeneration === generation) { pollInFlight = false; render(); }
+      if (activeRead === readGeneration) { pollInFlight = false; render(); }
     }
   }
 
@@ -1041,26 +1069,23 @@
     host = String(session?.host || "");
     const grantLost = mode !== "paired" || ["unavailable", "revoked", "unknown", "expired"].includes(pairState);
     if (!connected && (wasConnected || grantLost)) {
-      generation++;
-      pollInFlight = false;
-      sendingKey = "";
-      steering = deciding = false;
+      resetPairing();
       if (grantLost) clearIdentityState();
     }
     pollError = "";
     if (connected) {
-      const activeGeneration = generation;
+      const activeRead = readGeneration;
       if (modern && !wasConnected) Object.assign(view, {screen:"activity",tab:"activity",origin:"activity"});
       view.screen = TAB_SCREENS.has(view.screen) ? view.screen : "workspace";
       view.tab = TAB_SCREENS.has(view.tab) ? view.tab : "workspace";
       try {
         await refreshLists();
-        if (generation !== activeGeneration) return;
+        if (readGeneration !== activeRead) return;
         if (modern && !wasConnected) await resumeChat(session);
-        if (generation !== activeGeneration) return;
+        if (readGeneration !== activeRead) return;
         pollError = "";
       } catch (error) {
-        if (generation !== activeGeneration) return;
+        if (readGeneration !== activeRead) return;
         pollError = pollMessage(error);
       }
       startPoll();
@@ -1107,11 +1132,7 @@
 
   async function handleDisconnect() {
     mutationError = "";
-    generation++;
-    pollInFlight = false;
-    sendingKey = "";
-    steering = false;
-    deciding = false;
+    resetPairing();
     try {
       const session = await bridge(nearby && comparison && pairState==="pending" ? "cancelPairing" : "disconnect");
       if (session.cancelled) return;
@@ -1122,12 +1143,6 @@
       mutationError = error instanceof Error ? error.message : String(error);
       render({ force: true });
     }
-  }
-
-  function upsertRun(run) {
-    const index = runs.findIndex((item) => String(item.id) === String(run.id));
-    if (index >= 0) runs[index] = run;
-    else runs.unshift(run);
   }
 
   async function submitNew(form) {
@@ -1141,29 +1156,46 @@
     sendingKey = field.dataset.draft;
     mutationError = "";
     render({ force: true });
-    const activeGeneration = generation;
-    let run = null;
+    const activePairing = pairingGeneration;
     try {
-      run = await bridge("create", { agentId, prompt, ...(previous ? {replyToRunId:previous.id} : {}) });
-      if (activeGeneration !== generation) return;
+      // The original parent is part of the phone's receipt key, even if the chat has advanced.
+      const replyToRunId = pendingReplies.get(sendingKey) || previous?.id;
+      if (mode === "paired" && modern) {
+        if (previous) pendingReplies.set(sendingKey, replyToRunId);
+        rememberDraft(sendingKey);
+        flushDraft();
+      }
+      const run = await bridge("create", { agentId, prompt, ...(previous ? {replyToRunId} : {}) });
+      if (activePairing !== pairingGeneration) return;
+      if (run?.rejected) {
+        pendingReplies.delete(sendingKey);
+        if (savedKey === sendingKey) { rememberDraft(savedKey); flushDraft(); }
+        throw new Error(run.rejected);
+      }
       if (typeof run?.id !== "string" || !run.id || run.agent_id !== agentId || typeof run.state !== "string") {
         throw new Error("Delivery is unconfirmed. Check your conversation before sending again.");
       }
       delete drafts[sendingKey];
+      pendingReplies.delete(sendingKey);
       if (savedKey === sendingKey) { rememberDraft(savedKey); flushDraft(); }
+      if (previous && previous.id !== replyToRunId) {
+        // A replay returns the original queued snapshot. Keep the newer conversation on screen.
+        await acknowledge(run);
+        if (activePairing === pairingGeneration) announce("Message confirmed");
+        return;
+      }
       // Creation returns only the new turn. Keep the thread visible until
       // the transcript arrives, which can take another round trip on cellular.
       if (previous?.conversation_id && previous.turns?.at(-1)?.id === previous.id &&
           run.conversation_id === previous.conversation_id && run.id !== previous.id && !run.turns) {
         run.turns = [...previous.turns.slice(-31), {id:run.id, prompt:run.prompt, state:run.state, result:run.result}];
       }
-      upsertRun(run);
-      eventCache.delete(run.id);
-      eventCursors.delete(run.id);
+      // A poll can observe the finished turn before the creation receipt arrives.
+      if (!runById(run.id)) runs.unshift(run);
       // A slow receipt must not pull someone back out of another chat or tab.
       if (main.querySelector("textarea[data-draft]")?.dataset.draft !== sendingKey) {
         await acknowledge(run);
-        if (activeGeneration === generation) announce(modern ? "Message sent" : "Run queued");
+        if (activePairing === pairingGeneration) announce(modern ? "Message sent" : "Run queued");
         return;
       }
       navigate(
@@ -1173,32 +1205,34 @@
       await acknowledge(run);
       try {
         await fetchEvents(run.id);
-        if (activeGeneration !== generation) return;
+        if (activePairing !== pairingGeneration) return;
         render();
       } catch (error) {
-        if (activeGeneration !== generation) return;
+        if (activePairing !== pairingGeneration) return;
         pollError = pollMessage(error);
         render({ force: true });
       }
     } catch (error) {
-      if (activeGeneration !== generation) return;
+      if (activePairing !== pairingGeneration) return;
       mutationError = error.message;
       render({ force: true });
     } finally {
-      if (activeGeneration === generation) { sendingKey = ""; render(); }
+      if (activePairing === pairingGeneration) { sendingKey = ""; render(); }
     }
   }
 
   async function submitControl(job, request) {
     if (mutationsDisabled() || awaiting.has(job.runId)) return;
-    const activeGeneration = generation;
+    const activePairing = pairingGeneration;
     steering = job.kind === "steer";
     deciding = job.kind === "approval";
     mutationError = "";
     render({ force: true });
     try {
+      const activeRead = readGeneration;
       await fetchEvents(job.runId);
-      if (activeGeneration !== generation) return;
+      if (activePairing !== pairingGeneration) return;
+      if (activeRead !== readGeneration || switchingRoute) throw new Error("Connection changed. Check the run before trying again.");
       const run = runById(job.runId);
       const state = run?.state;
       const available = job.kind === "approval"
@@ -1210,15 +1244,15 @@
       if (ack?.ok !== true || ack.pending !== true) {
         throw new Error("Delivery could not be confirmed. Check the run thread before trying again.");
       }
-      if (activeGeneration !== generation) return;
+      if (activePairing !== pairingGeneration) return;
       awaiting.set(job.runId, job);
       announce("Waiting for worker confirmation");
       await acknowledge(ack);
       await fetchEvents(job.runId);
     } catch (error) {
-      if (activeGeneration === generation) mutationError = error.message;
+      if (activePairing === pairingGeneration) mutationError = error.message;
     } finally {
-      if (activeGeneration === generation) { steering = false; deciding = false; render(); }
+      if (activePairing === pairingGeneration) { steering = false; deciding = false; render(); }
     }
   }
 
@@ -1226,7 +1260,7 @@
     const field = form.querySelector("[data-draft]");
     const run = runById(view.runId);
     const text = field?.value.trim();
-    if (!run || !text || !allowed(run, "canSteer") || !["running", "waiting_input"].includes(run.state)) return;
+    if (!run || !text || pendingReplies.has(field.dataset.draft) || !allowed(run, "canSteer") || !["running", "waiting_input"].includes(run.state)) return;
     return submitControl({ kind:"steer", runId:run.id, key:field.dataset.draft, text }, { text });
   }
 
@@ -1235,6 +1269,27 @@
     if (!request || runById(request.runId)?.state !== "waiting_approval" || !allowed(runById(request.runId), "canDecide")) return;
     const { runId, approvalId } = request;
     return submitControl({ kind:"approval", runId, approvalId, decision }, { approvalId, decision });
+  }
+
+  async function switchRoute(action) {
+    if (switchingRoute) return;
+    const activePairing = pairingGeneration;
+    switchingRoute = true;
+    render();
+    try {
+      const result = await bridge(action, {enabled:action === "relay" ? !useRelay : !cellularTest});
+      if (activePairing !== pairingGeneration) return;
+      if ("useRelay" in result) useRelay = result.useRelay;
+      cellularTest = !!result.cellularTest;
+      route = pollError = "";
+      resetReads();
+      render();
+      await poll();
+    } catch (error) {
+      if (activePairing === pairingGeneration) mutationError = error.message;
+    } finally {
+      if (activePairing === pairingGeneration) { switchingRoute = false; render(); }
+    }
   }
 
   function openApproval(approvalId) {
@@ -1272,11 +1327,11 @@
         agentId: run.agent_id,
         origin: TAB_SCREENS.has(view.screen) ? view.screen : view.origin,
       });
-      const activeGeneration = generation;
+      const activeRead = readGeneration;
       fetchEvents(run.id)
-        .then(() => { if (activeGeneration === generation) render(); })
+        .then(() => { if (activeRead === readGeneration) render(); })
         .catch((error) => {
-          if (activeGeneration !== generation) return;
+          if (activeRead !== readGeneration) return;
           pollError = pollMessage(error);
           render({ force: true });
         });
@@ -1286,19 +1341,7 @@
     switch (btn.dataset.act) {
       case "cellularTest":
       case "relay":
-        if (switchingRoute) break;
-        switchingRoute = true;
-        btn.disabled = true;
-        bridge(btn.dataset.act, {enabled:btn.dataset.act === "relay" ? !useRelay : !cellularTest}).then(result => {
-          if ("useRelay" in result) useRelay = result.useRelay;
-          cellularTest = !!result.cellularTest;
-          route = "";
-          pollError = mutationError = "";
-          generation++;
-          pollInFlight = false;
-          render();
-          return poll();
-        }).catch(error => { mutationError = error.message; render(); }).finally(() => { switchingRoute = false; });
+        switchRoute(btn.dataset.act);
         break;
       case "nearby":
       case "pair":
@@ -1372,6 +1415,11 @@
   root.addEventListener("input", (event) => {
     const key = event.target.dataset?.draft;
     if (!key) return;
+    if (pendingReplies.has(key) && drafts[key]?.trim() !== event.target.value.trim()) {
+      pendingReplies.delete(key);
+      mutationError = "";
+      render();
+    }
     drafts[key] = event.target.value;
     rememberDraft(key);
     const button = event.target.form?.querySelector('[data-act="send"]');
