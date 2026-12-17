@@ -24,6 +24,7 @@ import { desktopResourcePaths } from '../runtime/computer-runtime.ts';
 import { soakMode } from './helpers/soak-loop.mjs';
 import { runComposeSoak } from './helpers/compose-soak.mjs';
 import { monitorSoakContainers } from './helpers/soak-containers.mjs';
+import { assertFixtureReview } from './helpers/fixture-reviews.mjs';
 
 const configOnly = process.argv.includes('--config-only');
 const soak = soakMode(process.argv.slice(2));
@@ -233,7 +234,7 @@ const prepareRuntime = () => new Promise((resolve, reject) => {
 const operatorToken = async () => (await nodeIn('open-harness', `const r = await fetch('http://127.0.0.1:4317/v1/bootstrap',{headers:${JSON.stringify({ Authorization: 'Bearer ' + token })}}); if (!r.ok) throw new Error('Operator bootstrap failed: '+r.status); console.log(JSON.stringify({token:(await r.json()).token}));`)).token;
 const mintBrowserCode = async (ttl = 300) => JSON.parse(await dc(['exec', '-T', 'open-harness', 'node', '/opt/open-harness/runtime/browser-pair.mjs', '--ttl-seconds', String(ttl)]));
 const pairBrowser = code => fetch(endpoint + '/api/local/v1/browser/pair', { method: 'POST', signal: AbortSignal.timeout(15_000), headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
-async function waitRun(run, { waitForInput = false, answerInputs = true, approvalDecision } = {}) {
+async function waitRun(run, { waitForInput = false, answerInputs = true, approvalDecision, reviews = [] } = {}) {
   const deadline = Date.now() + timing.runMs, answered = new Set();
   let lastSnapshot;
   while (Date.now() < deadline) {
@@ -242,10 +243,14 @@ async function waitRun(run, { waitForInput = false, answerInputs = true, approva
     for (const approval of snapshot.events.filter(event => event.type === 'approval.request')) {
       const id = approval.payload.approvalId;
       if (!answered.has(id)) {
-        assert.ok(approvalDecision, 'Unexpected approval request.');
         assert.equal(snapshot.run.state, 'waiting_approval');
-        assert.equal(await nodeIn('open-harness', "import fs from 'node:fs'; console.log(JSON.stringify(fs.statSync('/data/shared/compose-verified.txt').mode & 0o777));"), 0o600, 'The flagged command must not execute before approval.');
-        answered.add(id); await api(`/v1/runs/${run.id}/approval`, 'POST', { approvalId: id, decision: approvalDecision });
+        if (approvalDecision) {
+          const command = 'chmod 666 /workspace/shared/compose-verified.txt';
+          if (approval.payload.managedReview) assertFixtureReview(approval.payload, { tool: 'terminal', args: { command } });
+          else assert.equal(approval.payload.command, command);
+          assert.equal(await nodeIn('open-harness', "import fs from 'node:fs'; console.log(JSON.stringify(fs.statSync('/data/shared/compose-verified.txt').mode & 0o777));"), 0o600, 'The flagged command must not execute before approval.');
+        } else assertFixtureReview(approval.payload, reviews.shift());
+        answered.add(id); await api(`/v1/runs/${run.id}/approval`, 'POST', { approvalId: id, decision: approvalDecision ?? 'approve' });
       }
     }
     if (waitForInput && snapshot.run.pendingInputs?.length) return snapshot;
@@ -255,6 +260,7 @@ async function waitRun(run, { waitForInput = false, answerInputs = true, approva
     if (['completed', 'failed', 'cancelled', 'interrupted'].includes(snapshot.run.state)) {
       snapshots.push(snapshot);
       assert.equal(snapshot.run.state, 'completed', JSON.stringify(snapshot));
+      assert.equal(reviews.length, 0, 'Expected tool review was never requested.');
       assert.equal(waitForInput, false, 'Shutdown fixture completed before waiting for input.');
       return snapshot;
     }
@@ -397,7 +403,11 @@ console.log(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), write
   const task = await api('/v1/tasks', 'POST', { boardId: board.id, stageId: board.stages[0].id, teamId: team.id, title: 'Compose persists this card', ownerAgentId: agentId });
   console.log('Exercising real Hermes file, input, task MCP, policy, and conversation flows.');
   const first = await api('/v1/runs', 'POST', { agentId, conversationId, prompt: 'COMPOSE_SMOKE: The continuity marker is COMPOSE_SEED_729. Write the artifact, clarify, list tasks, and finish.' });
-  firstSnapshot = await waitRun(first);
+  firstSnapshot = await waitRun(first, { reviews: [
+    { tool: 'mcp__open_harness__api_request', args: { credentialRef: 'COMPOSE_API_KEY', url: 'https://other.example.test/account', method: 'GET' } },
+    { tool: 'mcp__open_harness__api_request', args: { credentialRef: 'COMPOSE_API_KEY', url: 'https://api.example.test/account', method: 'DELETE' } },
+    { tool: 'mcp__open_harness__api_request', args: { credentialRef: 'NOT_GRANTED', url: 'https://api.example.test/account', method: 'GET' } },
+  ] });
   assert.match(firstSnapshot.run.result, /COMPOSE_SMOKE_COMPLETE/);
   for (const type of ['clarify.request', 'input.resolved', 'message.complete']) assert.ok(firstSnapshot.events.some(event => event.type === type), type);
   assert.ok(firstSnapshot.events.some(event => event.type === 'tool.complete' && event.payload.name === 'write_file'));

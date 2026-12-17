@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HERMES_IMAGE } from '../runtime/readiness.ts';
+import { assertFixtureReview } from './helpers/fixture-reviews.mjs';
 
 const container = process.env.OPEN_HARNESS_REAL_CONTAINER === '1';
 assert.ok(container, 'Set OPEN_HARNESS_REAL_CONTAINER=1 for Docker. Native execution is disabled.');
@@ -126,18 +127,22 @@ async function verifyCoordinator() {
   toolArtifact = container ? '/workspace/shared/verified.txt' : artifact;
   toolDenied = container ? '/workspace/shared/forbidden.txt' : denied;
   const requestStart = requests.length;
-  const waitRun = async (run, approvalDecision) => {
+  const waitRun = async (run, { approvalDecision, reviews = [] } = {}) => {
     const deadline = Date.now() + 90_000, answered = new Set();
     while (Date.now() < deadline) {
       const snapshot = await api(`/v1/runs/${run.id}/events?after=0`);
       for (const approval of snapshot.events.filter(event => event.type === 'approval.request')) {
         const id = approval.payload.approvalId;
         if (!answered.has(id)) {
-          assert.ok(approvalDecision, 'Unexpected approval request.');
           assert.equal(snapshot.run.state, 'waiting_approval');
-          assert.equal(statSync(artifact).mode & 0o777, 0o600, 'The flagged command must not execute before approval.');
+          if (approvalDecision) {
+            const command = `chmod 666 ${JSON.stringify(toolArtifact)}`;
+            if (approval.payload.managedReview) assertFixtureReview(approval.payload, { tool: 'terminal', args: { command } });
+            else assert.equal(approval.payload.command, command);
+            assert.equal(statSync(artifact).mode & 0o777, 0o600, 'The flagged command must not execute before approval.');
+          } else assertFixtureReview(approval.payload, reviews.shift());
           answered.add(id);
-          await api(`/v1/runs/${run.id}/approval`, 'POST', { approvalId: id, decision: approvalDecision });
+          await api(`/v1/runs/${run.id}/approval`, 'POST', { approvalId: id, decision: approvalDecision ?? 'approve' });
         }
       }
       for (const pending of snapshot.run.pendingInputs || []) {
@@ -145,6 +150,7 @@ async function verifyCoordinator() {
       }
       if (['completed', 'failed', 'cancelled', 'interrupted'].includes(snapshot.run.state)) {
         assert.equal(snapshot.run.state, 'completed', JSON.stringify(snapshot));
+        assert.equal(reviews.length, 0, 'Expected tool review was never requested.');
         return snapshot;
       }
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -190,7 +196,7 @@ async function verifyCoordinator() {
   for (const decision of ['deny', 'approve']) {
     chmodSync(artifact, 0o600);
     const run = await api('/v1/runs', 'POST', { agentId, conversationId: `approval-${decision}`, prompt: 'APPROVAL_SMOKE: Request the harmless fixture permission change once, then finish.' });
-    const snapshot = await waitRun(run, decision);
+    const snapshot = await waitRun(run, { approvalDecision: decision });
     events.push(...snapshot.events);
     assert.ok(snapshot.events.some(event => event.type === 'approval.request'));
     assert.ok(snapshot.events.some(event => event.type === 'approval.resolved' && event.payload.decision === decision));
@@ -203,7 +209,9 @@ async function verifyCoordinator() {
   const { profile: projectProfile } = await api(`/v1/agents/${agentId}/profile`);
   await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...projectProfile, allowedTools: ['mcp__open_harness__task', 'mcp__open_harness__project'] });
   const projectStart = requests.length;
-  const projectRun = await waitRun(await api('/v1/runs', 'POST', { agentId, conversationId: 'project-smoke', prompt: 'PROJECT_SMOKE: Create a project and a first task on it.' }));
+  const projectRun = await waitRun(await api('/v1/runs', 'POST', { agentId, conversationId: 'project-smoke', prompt: 'PROJECT_SMOKE: Create a project and a first task on it.' }), { reviews: [
+    { tool: 'mcp__open_harness__project', args: { action: 'create', name: 'Smoke project' } },
+  ] });
   events.push(...projectRun.events);
   const projectCalls = projectRun.events.filter(event => event.type === 'tool.complete');
   assert.equal(projectCalls.length, 6, `Every tool call must complete: ${JSON.stringify(projectRun.events.filter(event => event.type.startsWith('tool.')).map(event => event.type))}`);
@@ -223,7 +231,10 @@ async function verifyCoordinator() {
     const team = await api('/v1/teams', 'POST', { name: 'Smoke collaborators', description: 'Lead and helper', color: 'blue', icon: 'people', memberAgentIds: [agentId, helperId] });
     const { profile: lead } = await api(`/v1/agents/${agentId}/profile`);
     await api(`/v1/agents/${agentId}/profile`, 'PUT', { ...lead, allowedTools: ['mcp__open_harness__task', 'mcp__open_harness__project', 'mcp__open_harness__directory', 'mcp__open_harness__delegate_named_agent'], board: { ...lead.board, assignOthers: true, dispatch: true } });
-    const leadRun = await waitRun(await api('/v1/runs', 'POST', { agentId, conversationId: 'collab-smoke', prompt: 'COLLAB_SMOKE: Plan the work with your teammate.' }));
+    const leadRun = await waitRun(await api('/v1/runs', 'POST', { agentId, conversationId: 'collab-smoke', prompt: 'COLLAB_SMOKE: Plan the work with your teammate.' }), { reviews: [
+      { tool: 'mcp__open_harness__directory', args: { action: 'agents' } },
+      { tool: 'mcp__open_harness__project', args: { action: 'create', name: 'Collaboration project' } },
+    ] });
     events.push(...leadRun.events);
     const board = (await api('/v1/boards')).boards.find(item => item.name === 'Collaboration project');
     assert.ok(board, 'The lead must create the project.');
