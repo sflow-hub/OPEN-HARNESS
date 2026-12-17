@@ -61,14 +61,14 @@ test('submit jobs and reopen results with JavaScript disabled', async ({ page, c
     await page.goto(base + '/ui/jobs');
     const form = page.locator('form[action="/ui/jobs/submit"]');
     await form.getByLabel('Agent').selectOption(id);
-    await form.getByLabel('Prompt').fill(prompt);
-    await form.getByRole('button', { name: 'Run', exact: true }).click();
+    await form.getByRole('textbox', { name: 'New chat', exact: true }).fill(prompt);
+    await form.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page).toHaveURL(/\/ui\/jobs\/[\da-f-]+/);
     return page.url();
   }
   for (const [, id, , name] of agents.filter(([, , harness]) => harness !== 'codex')) {
     await submit(id, 'Verify the headless workspace.');
-    await expect(page.locator('pre').first()).toContainText(`${name} mock completed the task.`, { timeout: 20_000 });
+    await expect(page.locator('.thread article').last().locator('pre').last()).toContainText(`${name} mock completed the task.`, { timeout: 20_000 });
   }
   const runUrl = await submit('builder', 'MOCK_SLOW verify the headless workspace.');
   await page.close();
@@ -80,7 +80,7 @@ test('submit jobs and reopen results with JavaScript disabled', async ({ page, c
   }, { timeout: 20_000 }).toBe('completed');
   const reopened = await context.newPage();
   await reopened.goto(runUrl);
-  await expect(reopened.locator('pre').first()).toContainText('Codex mock completed the task.', { timeout: 20_000 });
+  await expect(reopened.locator('.thread article').last().locator('pre').last()).toContainText('Codex mock completed the task.', { timeout: 20_000 });
   for (const section of ['profile', 'credentials', 'teams', 'boards', 'routines', 'memory', 'skills', 'files', 'machines']) {
     const response = await reopened.goto(base + '/ui/' + section);
     expect(response?.status()).toBe(200);
@@ -203,10 +203,10 @@ test('a rejected job keeps the draft and selected agent without JavaScript', asy
   const form = page.locator('form[action="/ui/jobs/submit"]');
   await form.getByRole('combobox', { name: 'Agent', exact: true }).selectOption(agentIds[1]);
   const draft = '   \n  ';
-  await form.getByRole('textbox', { name: 'Prompt', exact: true }).fill(draft);
-  await form.getByRole('button', { name: 'Run', exact: true }).click();
+  await form.getByRole('textbox', { name: 'New chat', exact: true }).fill(draft);
+  await form.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('Enter a prompt.');
-  await expect(form.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveValue(draft);
+  await expect(form.getByRole('textbox', { name: 'New chat', exact: true })).toHaveValue(draft);
   await expect(form.getByRole('combobox', { name: 'Agent', exact: true })).toHaveValue(agentIds[1]);
   const csrf = await form.locator('input[name="csrf"]').inputValue();
   const response = await page.request.post(base + '/ui/jobs/submit', { headers: { Origin: base }, form: { csrf, agentId: 'missing-agent', prompt: '</textarea><script>draft</script> & keep this' } });
