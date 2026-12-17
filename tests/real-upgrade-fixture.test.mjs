@@ -378,13 +378,13 @@ function fakePlaywright() {
   fs.writeFileSync(join(dir,'package.json'),'{"private":true}');fs.writeFileSync(join(pkg,'package.json'),'{"name":"@playwright/test","main":"index.js"}');fs.writeFileSync(join(pkg,'index.js'),FAKE_PLAYWRIGHT);return dir;
 }
 // Fake coordinator: original0.3 has no pending lists or conversation route; current pairs, asks and waits.
-async function fakeCoordinator({version,stage,handshake,failKind,approvalInOriginal=true,pairCode}) {
+async function fakeCoordinator({version,handshake,failKind,approvalInOriginal=true,pairCode}) {
   const token='fixture-token',ui='ui-token',runs=[],events=new Map(),record={decisions:[],inputs:[],pairs:[]};let seq=0,paired=false,pairUsed=false;
   const add=(run,type,payload={})=>events.get(run.id).push({seq:++seq,id:'e'+seq,runId:run.id,type,payload,createdAt:new Date().toISOString()});
   const finish=run=>{run.state='completed';run.result=`REAL_UPGRADE_${run.kind}_${run.stage}_COMPLETE`;run.pendingApprovals=[];run.pendingInputs=[];add(run,'run.completed',{result:run.result});};
   const create=(input,at=new Date().toISOString())=>{const [,kind,jobStage]=/UPGRADE_(MAIN|DENY|APPROVE)_(BASELINE|UPGRADED|ROLLBACK)/.exec(input.prompt);const run={id:'run-'+(runs.length+1),agent_id:input.agentId,conversation_id:input.conversationId,prompt:input.prompt,state:'running',result:null,error:null,created_at:at,updated_at:at,kind,stage:jobStage,pendingApprovals:[],pendingInputs:[]};runs.push(run);events.set(run.id,[]);add(run,'run.started');return run;};
   if(version==='current')for(const [i,kind] of KINDS.entries()){const run=create({agentId:'upgrade-alpha',conversationId:'baseline-'+kind,prompt:`UPGRADE_${kind}_BASELINE: Perform only this synthetic fixture job.`},`2026-09-2${i+1}T00:00:00.000Z`);finish(run);}
-  const view=run=>{const {kind,stage:_s,pendingApprovals,pendingInputs,...row}=run;return version==='current'?{...row,pendingApprovals,pendingInputs}:row;};
+  const view=run=>{const row={...run};delete row.kind;delete row.stage;if(version!=='current'){delete row.pendingApprovals;delete row.pendingInputs;}return row;};
   const progress=run=>setTimeout(()=>{
     if(run.kind===failKind){run.state='failed';run.error='Model endpoint refused http://127.0.0.1:3000/#pair=SECRETPAIRCODE';add(run,'run.failed',{error:run.error});return;}
     if(version==='current'&&run.kind==='MAIN'){run.state='waiting_input';run.pendingInputs=[{inputId:'input-'+run.id,type:'clarify'}];add(run,'clarify.request',{inputId:'input-'+run.id});return;}
@@ -410,11 +410,11 @@ async function fakeCoordinator({version,stage,handshake,failKind,approvalInOrigi
   return {server,runs,record,token,url:`http://127.0.0.1:${server.address().port}`,close:()=>{server.close();server.closeAllConnections();}};
 }
 async function runBrowser({version,stage,failKind,approvalInOriginal,verify,launchFails=false}) {
-  const handshake=temp('oh-upgrade-browser-'),pairCode=version==='current'?'pair-code-1':undefined,backend=await fakeCoordinator({version,stage,handshake,failKind,approvalInOriginal,pairCode}),calls=[];
+  const handshake=temp('oh-upgrade-browser-'),pairCode=version==='current'?'pair-code-1':undefined,backend=await fakeCoordinator({version,handshake,failKind,approvalInOriginal,pairCode}),calls=[];
   const protocol=browserHandshake({stage,handshake,
     prepare:async kind=>{calls.push(`prepare:${kind}`);},
     confirmPending:async(kind,runId)=>{const run=backend.runs.find(r=>r.id===runId);calls.push(`pending:${kind}`);assert.equal(run.state,'waiting_approval','The approval is still pending while the parent inspects it');assert.equal(backend.record.decisions.filter(d=>d.kind===kind).length,0,'No UI decision before the parent acknowledgement');},
-    verify:async(kind,runId,pending)=>{calls.push(`verify:${kind}`);assert.equal(backend.runs.find(r=>r.id===runId).state,'completed');await verify?.(kind);}});
+    verify:async(kind,runId)=>{calls.push(`verify:${kind}`);assert.equal(backend.runs.find(r=>r.id===runId).state,'completed');await verify?.(kind);}});
   const spec={dependencies:fakePlaywright(),chromiumExecutable:launchFails?'/opt/fake/launch-fails':'/opt/fake/chrome',url:backend.url,api:backend.url,token:backend.token,stage,pairCode,handshake};
   let error;try{await command(process.execPath,[HELPER],{env:{PATH:process.env.PATH,FAKE_PW_CAP:'3000'},input:JSON.stringify(spec),timeout:60000,onLine:protocol.onLine});}catch(e){error=e;}finally{backend.close();}
   return {error,calls,record:backend.record,result:protocol.result(),handshake,runs:backend.runs};

@@ -47,7 +47,7 @@ const legacy = (computer: Partial<AgentProfile['computer']>) => async (page: Pag
     await route.fulfill({ response, json: { ...body, profile: { ...body.profile, computer: { ...body.profile.computer, ...computer } } } });
   });
 };
-async function openFolders(page: Page, project: string) {
+async function openFolders(page: Page) {
   await openNavigation(page);
   await page.locator('aside.sidebar').getByRole('button', { name: 'Folders', exact: true }).click();
   const screen = page.locator('.folders-content');
@@ -202,7 +202,7 @@ const exporting = (folderExports: MachineInfo['folderExports']) => async (page: 
   });
 };
 
-test('a Docker Desktop install offers only the folders exported to it, at their container paths', async ({ page }, testInfo) => {
+test('a Docker Desktop install offers only the folders exported to it, at their container paths', async ({ page }) => {
   await exporting([{ path: '/host-folders/project', mode: 'read' }, { path: '/host-folders/notes', mode: 'write' }])(page);
   // The mock coordinator runs natively, where /host-folders does not exist; the save is checked as the dashboard sends it.
   let sent: { revision: number; folders: SharedFolder[] } | null = null;
@@ -213,7 +213,7 @@ test('a Docker Desktop install offers only the folders exported to it, at their 
   });
   await page.goto(`/?controlPort=${process.env.OPEN_HARNESS_TEST_PORT || 4317}`);
   await expect(page.getByRole('button', { name: 'Edit Atlas profile' })).toBeVisible();
-  const screen = await openFolders(page, testInfo.project.name);
+  const screen = await openFolders(page);
   // A path on the computer is named only to say it cannot be used here.
   const note = screen.getByText('Open Harness is running in Docker Desktop');
   await expect(note).toContainText('/host-folders/');
@@ -253,11 +253,11 @@ test('a Docker Desktop install offers only the folders exported to it, at their 
   await expect(panel.getByText(/use host\.docker\.internal/)).toHaveCount(0);
 });
 
-test('with nothing exported, the Folders screen says how to export a folder instead of offering a path box', async ({ page }, testInfo) => {
+test('with nothing exported, the Folders screen says how to export a folder instead of offering a path box', async ({ page }) => {
   await exporting([])(page);
   await page.goto(`/?controlPort=${process.env.OPEN_HARNESS_TEST_PORT || 4317}`);
   await expect(page.getByRole('button', { name: 'Edit Atlas profile' })).toBeVisible();
-  const screen = await openFolders(page, testInfo.project.name);
+  const screen = await openFolders(page);
   await expect(screen.getByRole('button', { name: 'Add folder' })).toBeDisabled();
   const note = screen.getByText('Open Harness is running in Docker Desktop');
   await expect(note).toContainText('None are exported yet');
@@ -265,14 +265,14 @@ test('with nothing exported, the Folders screen says how to export a folder inst
   await expect(screen.getByLabel('Folder 1 path')).toHaveCount(0);
 });
 
-test('a saved folder the exports no longer cover is shown as such, and a read-only export asks for read-only access', async ({ page }, testInfo) => {
+test('a saved folder the exports no longer cover is shown as such, and a read-only export asks for read-only access', async ({ page }) => {
   await exporting([{ path: '/host-folders/project', mode: 'read' }])(page);
   await page.route(`${control}/v1/folders`, route => route.request().method() === 'GET'
     ? route.fulfill({ json: { revision: 7, folders: [{ id: 'gone', name: 'gone', path: '/host-folders/old', mode: 'read', machineId: 'local', agents: { atlas: 'read' } }, { id: 'narrowed', name: 'narrowed', path: '/host-folders/project', mode: 'write', machineId: 'local', agents: { atlas: 'write' } }] } })
     : route.fallback());
   await page.goto(`/?controlPort=${process.env.OPEN_HARNESS_TEST_PORT || 4317}`);
   await expect(page.getByRole('button', { name: 'Edit Atlas profile' })).toBeVisible();
-  const screen = await openFolders(page, testInfo.project.name);
+  const screen = await openFolders(page);
   const gone = screen.getByLabel('Folder 1 path');
   await expect(gone).toHaveValue('/host-folders/old');
   await expect(gone.getByRole('option').first()).toHaveText('/host-folders/old · no longer exported');

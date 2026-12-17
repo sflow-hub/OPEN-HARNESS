@@ -9,7 +9,7 @@ import { lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve,sep } from 'node:path';
 import { DEFAULT_NETWORK, type ComputerConfig } from '../lib/agent-profile';
 import { ensureTeamFolders, safeTeamIds } from './teams';
-import { HERMES_IMAGE, RUNTIME_LABEL, classifyContract, imageContract, imageContractWith, imageInspectionArgs, runtimeImageMessage } from './readiness';
+import { HERMES_IMAGE, classifyContract, imageContract, imageContractWith, imageInspectionArgs, runtimeImageMessage } from './readiness';
 import { assertSandboxedComputer, sharedFolderSource } from './computer-validation';
 import { folderTarget, namedFolders, UNSANDBOXED_COMPUTER_MESSAGE } from '../lib/agent-profile';
 import { createVerifiedFolderContainer, createVerifiedFolderContainerAsync, pinSelectedFolders, requiresFolderVerification } from './folder-mounts';

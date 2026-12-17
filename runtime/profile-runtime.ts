@@ -6,7 +6,7 @@ import { copyFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { API_TOOL, bindingSecretName, COMPUTER_TOOL, folderNotice, folderTarget, HANDOFF_TOOL, MESSAGE_TOOL, ROUTINE_TOOL, runCwd, TASK_TOOL, WORKSPACE_PERMISSIONS, runToolGrants, type AgentProfile, type ModelChoice, type ToolCatalog, type ToolInfo } from '../lib/agent-profile';
-import { dockerStatusCached, ensureContainerAsync, HermesGateway } from './hermes';
+import { dockerStatusCached, ensureContainerAsync } from './hermes';
 import { WORKSPACE_TOOL } from '../lib/product';
 import { profileMemory } from './profile-memory';
 import { assertSandboxedComputer } from './computer-validation';

@@ -228,7 +228,7 @@ export async function runFixture(c) {
     await bindImage(key);disk(c.floors.engine);
     const saveProcess=spawn('docker',['image','save',c.images[key].tag],{env:envs.docker,detached:true,stdio:['ignore','pipe','pipe']});children.add(saveProcess);
     let saveError='';saveProcess.stderr.on('data',b=>{saveError=(saveError+b).slice(-4000);});
-    const saved=new Promise((resolve,reject)=>{saveProcess.once('error',reject);saveProcess.once('close',code=>{children.delete(saveProcess);code===0?resolve():reject(new Error(`Image save exited ${code}`));});});
+    const saved=new Promise((resolve,reject)=>{saveProcess.once('error',reject);saveProcess.once('close',code=>{children.delete(saveProcess);if(code===0)resolve();else reject(new Error(`Image save exited ${code}`));});});
     saved.catch(()=>{});// Awaited below; a failed load must not leave an unhandled rejection behind.
     const kill=()=>{if(saveProcess.exitCode===null&&saveProcess.signalCode===null){try{process.kill(-saveProcess.pid,'SIGKILL');}catch{}}};controller.signal.addEventListener('abort',kill,{once:true});
     try{await Promise.all([saved,run('docker',['exec','-i',engine,'docker','load'],{input:saveProcess.stdout,timeout:c.deadlines.transfer*1000})]);}
