@@ -9,6 +9,8 @@ import { HANDOFF_TOOL, profileAgent, ROUTINE_TOOL, TASK_TOOL, type AgentProfile,
 import { SchemaTooNewError, Store, type RunRow } from "./db";
 import { SecretStore, SecretsUnavailableError } from "./secrets";
 import { Credentials, CredentialError } from "./credentials";
+import { checkSlackCredential, normalizeSlackBotToken } from "./slack";
+import { slackToolCatalog } from "../lib/slack";
 import type { CredentialRecord, CredentialUsage, CredentialUse } from "../lib/credentials";
 import { validateComputerTarget } from './computer-validation';
 import { hermesApprovalDecision, HermesGateway, dockerStatusCached, ensureContainer, stopManagedContainers } from "./hermes";
@@ -18,9 +20,12 @@ import { TeamError, TeamStore } from "./teams";
 import { MachineError, Machines } from "./machines";
 import { encryptRunnerSecret } from "../lib/runner-crypto";
 import { exportAgentFiles, importAgentFiles, type TransferBundle } from './transfer-files';
-import { onboardingAction, onboardingStatus } from './readiness';
+import { onboardingStatusAsync, setupJobs } from './readiness';
 import { APP_VERSION } from '../lib/version';
 import { HERMES_COMMIT, HERMES_RELEASE } from '../lib/hermes-pin';
+import { HARNESS_CATALOG, type HarnessInstallation } from '../lib/harness';
+import { HarnessInstaller, cliHarnessTools } from './harness-install';
+import { createCliGateway, type RuntimeGateway } from './cli-harness';
 
 const root = resolve(process.env.OPEN_HARNESS_STATE_DIR || ".open-harness");
 mkdirSync(root, { recursive: true }); mkdirSync(join(root, "shared"), { recursive: true }); mkdirSync(join(root, "agents"), { recursive: true });
@@ -51,12 +56,14 @@ const tasks = new TaskStore(store.db);
 store.runListener = run => tasks.syncRun(run);
 tasks.reconcile();
 const machines = new Machines(store.db);
+const harnessInstaller = new HarnessInstaller(root);
+store.db.exec('CREATE TABLE IF NOT EXISTS machine_harness_installations(machine_id TEXT NOT NULL,harness TEXT NOT NULL,command_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(machine_id,harness))');
 const importedWorkspace = store.db.prepare("SELECT payload_json FROM migrations WHERE key='browser-v1'").get() as { payload_json: string } | undefined;
 const importedAgents = importedWorkspace ? JSON.parse(importedWorkspace.payload_json).agents || [] : [];
 for (const row of store.db.prepare("SELECT * FROM agents").all() as any[]) profiles.import({ ...row, description: "", tone: 0, memory: [], ...importedAgents.find((a: any) => a.id === row.id), config: JSON.parse(row.config_json) });
 const port = Number(process.env.OPEN_HARNESS_PORT || 4317);
-const gateways = new Map<string, HermesGateway>();
-const active = new Map<string, { gateway: HermesGateway; sessionId: string }>();
+const gateways = new Map<string, RuntimeGateway>();
+const active = new Map<string, { gateway: RuntimeGateway; sessionId: string }>();
 const remoteActive = new Map<string, { machineId: string; commandId: string }>();
 const remoteStopping = new Set<string>();
 const stoppingAgents = new Set<string>();
@@ -80,8 +87,8 @@ function allowedOrigin(origin?: string) { return origin && /^https?:\/\/(localho
 // because from the browser's point of view the request is same-origin. The one thing it
 // cannot forge is the Host header, which still carries the attacker's own name.
 function loopbackHost(host?: string) { return Boolean(host && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)); }
-async function body(req: IncomingMessage) {
-  let text = ""; for await (const chunk of req) { text += chunk; if (text.length > 5_000_000) throw new Error("Request too large."); }
+async function body(req: IncomingMessage, limit = 5_000_000) {
+  let text = ""; for await (const chunk of req) { text += chunk; if (text.length > limit) throw new Error("Request too large."); }
   return text ? JSON.parse(text) : {};
 }
 function authenticated(req: IncomingMessage) {
@@ -113,7 +120,27 @@ function appendAgentLog(agentId: string, entry: { level?: string; message?: stri
 function profileResponse(profile: AgentProfile) {
   const live = store.listRuns().find(run => run.agent_id === profile.id && ["running", "waiting_approval", "waiting_input"].includes(run.state));
   const snapshot = live ? profiles.runSnapshot(live.id) : null;
-  return { profile, effectiveModel: profiles.effective(profile), activeRevision: snapshot?.revision ?? null, pending: Boolean(snapshot && (snapshot.revision !== profile.revision || JSON.stringify(snapshot.effectiveModel) !== JSON.stringify(profiles.effective(profile)) || JSON.stringify(snapshot.computer) !== JSON.stringify(profile.computer))), secretNames: secrets.names(), credentials: credentialRecords(), machine: machines.get(profile.computer.machineId), transfer: machines.transferStatus(profile.id) };
+  return { profile, harnessInstallation: harnessInstallation(profile), effectiveModel: profiles.effective(profile), activeRevision: snapshot?.revision ?? null, pending: Boolean(snapshot && (snapshot.revision !== profile.revision || JSON.stringify(snapshot.effectiveModel) !== JSON.stringify(profiles.effective(profile)) || JSON.stringify(snapshot.computer) !== JSON.stringify(profile.computer))), secretNames: secrets.names(), credentials: credentialRecords(), machine: machines.get(profile.computer.machineId), transfer: machines.transferStatus(profile.id) };
+}
+
+function harnessInstallation(profile: AgentProfile): HarnessInstallation {
+  const harness = profile.harness, machineId = profile.computer.machineId;
+  if (harness === 'hermes' && profile.computer.access === 'direct') { const ready = machines.get(machineId).capabilities.direct; return { harness, state: ready ? 'ready' : 'not-installed', detail: ready ? 'Uses the Hermes host installation configured on this computer.' : 'Install Hermes and the managed policy extension on this computer to use direct access.', updatedAt: '' }; }
+  if (machineId === 'local') return harnessInstaller.status(harness);
+  const row = store.db.prepare('SELECT command_id,updated_at FROM machine_harness_installations WHERE machine_id=? AND harness=?').get(machineId, harness) as { command_id: string; updated_at: string } | undefined;
+  const command = row && machines.command(row.command_id);
+  const state = command?.state === 'completed' ? 'ready' : command?.state === 'leased' ? 'installing' : command?.state === 'queued' ? 'queued' : command?.state === 'failed' ? 'failed' : 'not-installed';
+  const detail = state === 'ready' ? 'Installed on the assigned computer.' : state === 'installing' ? 'Downloading and preparing the harness on the assigned computer.' : state === 'queued' ? 'Download queued. The assigned computer will install it when its runner connects.' : state === 'failed' ? String(command?.result?.error || 'Download failed on the assigned computer. Retry the download.') : 'Save this harness to download it on the assigned computer.';
+  return { harness, state, detail, updatedAt: row?.updated_at || '' };
+}
+function requestHarnessInstall(profile: AgentProfile, retry = false) {
+  if (profile.harness === 'hermes' && profile.computer.access === 'direct') return;
+  const status = harnessInstallation(profile);
+  if (['queued', 'installing'].includes(status.state) || (status.state === 'ready' && !retry)) return;
+  if (profile.computer.machineId === 'local') { void harnessInstaller.ensure(profile.harness).catch(() => {}); return; }
+  machines.canAssign(profile.computer.machineId, profile.id);
+  const command = machines.enqueue(profile.computer.machineId, profile.id, 'install-harness', { harness: profile.harness });
+  store.db.prepare('INSERT INTO machine_harness_installations VALUES(?,?,?,?) ON CONFLICT(machine_id,harness) DO UPDATE SET command_id=excluded.command_id,updated_at=excluded.updated_at').run(profile.computer.machineId, profile.harness, command.id, new Date().toISOString());
 }
 
 function credentialUses(ref: string): CredentialUsage {
@@ -123,7 +150,7 @@ function credentialUses(ref: string): CredentialUsage {
   if (profiles.defaults().model.credentialRef === ref) uses.push({ kind: "workspace-default" });
   for (const profile of profiles.list()) {
     if (!profile.model.inherit && profile.model.credentialRef === ref) uses.push({ kind: "agent-model", agentId: profile.id, agentName: profile.name });
-    for (const connector of profile.connectors) if (connector.secretRef === ref) uses.push({ kind: "agent-connector", agentId: profile.id, agentName: profile.name, connectorName: connector.name, enabled: connector.enabled });
+    for (const connector of profile.connectors) if (connector.secretRef === ref) uses.push({ kind: "agent-connector", agentId: profile.id, agentName: profile.name, connectorName: connector.name, ...(connector.kind === 'slack' ? { connectorKind: 'slack' } : {}), enabled: connector.enabled });
   }
   const activeRuns = store.listRuns().filter(run => ["running", "waiting_approval", "waiting_input"].includes(run.state)).filter(run => {
     const snapshot = profiles.runSnapshot(run.id);
@@ -140,9 +167,15 @@ function credentialRecords() { return credentials.rows().map(credentialRecord); 
 // sees a matching revision -- but it still bumps, which 409s any stale open editor.
 function reassignCredential(from: string, to: string) {
   const updated: string[] = [];
+  const currentProfiles = profiles.list();
+  if (currentProfiles.some(profile => profile.connectors.some(connector => connector.kind === 'slack' && connector.secretRef === from))) {
+    const target = credentials.row(to), error = 'Choose a saved Slack bot token with a stored value to move Slack connections.';
+    if (target.provider !== 'slack' || !credentials.present(to)) throw new CredentialError(error);
+    try { normalizeSlackBotToken(secrets.environment()[to]); } catch { throw new CredentialError(error); }
+  }
   const defaults = profiles.defaults();
   if (defaults.model.credentialRef === from) { profiles.setDefaults({ ...defaults.model, credentialRef: to }, defaults.revision); updated.push("workspace"); }
-  for (const profile of profiles.list()) {
+  for (const profile of currentProfiles) {
     const model = !profile.model.inherit && profile.model.credentialRef === from ? { ...profile.model, credentialRef: to } : profile.model;
     const connectors = profile.connectors.map(c => c.secretRef === from ? { ...c, secretRef: to } : c);
     if (model === profile.model && connectors.every((c, i) => c === profile.connectors[i])) continue;
@@ -169,6 +202,7 @@ async function runnerProbe(profile: AgentProfile, kind: 'probe-tools' | 'probe-r
 async function executeRemote(run: RunRow, snapshot: AgentProfile & { effectiveModel: ReturnType<Profiles['effective']> }) {
   const machine = machines.canAssign(snapshot.computer.machineId, run.agent_id);
   if (machine.status !== 'online') throw new Error(`${machine.name} is offline. This task will remain queued until its runner reconnects.`);
+  requestHarnessInstall(snapshot);
   const command = machines.enqueue(machine.id, run.agent_id, 'run', { runId: run.id, prompt: run.prompt, snapshot, encryptedSecrets: await dispatchSecrets(machine.id, snapshot, snapshot.effectiveModel), coordinationToken: agentToken(run.agent_id) });
   remoteActive.set(run.id, { machineId: machine.id, commandId: command.id });
   let offlineSince = 0;
@@ -202,6 +236,7 @@ async function performTransfer(transfer: { id: string; agentId: string; sourceMa
     const requiredSecrets = pending ? [effective?.credentialRef || '', ...pending.connectors.filter(item => item.enabled).map(item => item.secretRef)].filter(name => Boolean(name) && !secrets.has(name) && !process.env[name]) : [];
     let result: { checksum: string; validated?: boolean };
     if (transfer.destinationMachineId === 'local') {
+      if (pending && pending.computer.access !== 'direct') await harnessInstaller.ensure(pending.harness);
       if (pending) validateComputerTarget(pending, machines.get('local').capabilities, requiredSecrets, name => secrets.has(name) || Boolean(process.env[name]));
       result = { ...importAgentFiles(root, transfer.agentId, resolvedBundle), validated: true };
       if (pending?.computer.desktop !== 'none' && pending && process.env.OPEN_HARNESS_MOCK !== '1') {
@@ -211,7 +246,7 @@ async function performTransfer(transfer: { id: string; agentId: string; sourceMa
       }
     } else result = await waitRunnerCommand(machines.enqueue(transfer.destinationMachineId, transfer.agentId, 'import-agent', { transferId: transfer.id, bundle: resolvedBundle, profile: pending, requiredSecrets }).id) as { checksum: string; validated?: boolean };
     machines.setTransfer(transfer.id, 'verifying', 'Verifying transferred files.'); if (result.checksum !== resolvedBundle.checksum) throw new Error('Destination checksum does not match the source.');
-    if (transfer.pendingProfile) { profiles.applyTransferredProfile(transfer.pendingProfile); machines.reserve(transfer.sourceMachineId, transfer.agentId, false); machines.reserve(transfer.destinationMachineId, transfer.agentId, transfer.pendingProfile.computer.reserveMachine); }
+    if (transfer.pendingProfile) { profiles.applyTransferredProfile(transfer.pendingProfile); requestHarnessInstall(transfer.pendingProfile); machines.reserve(transfer.sourceMachineId, transfer.agentId, false); machines.reserve(transfer.destinationMachineId, transfer.agentId, transfer.pendingProfile.computer.reserveMachine); }
     machines.setTransfer(transfer.id, 'completed', `Transfer verified (${resolvedBundle.files.length} files). Source data was preserved.`);
   } catch (error) { if (transfer.pendingProfile) machines.reserve(transfer.destinationMachineId, transfer.agentId, false); machines.setTransfer(transfer.id, 'failed', `${error instanceof Error ? error.message : 'Transfer failed.'} Source assignment and data were preserved.`); }
   void pump();
@@ -255,7 +290,7 @@ function mapHermesEvent(run: RunRow, value: any) {
 
 async function execute(run: RunRow) {
   store.setRun(run.id, { state: "running" });
-  let subscribed: { gateway: HermesGateway; listener: (value: any) => void } | null = null;
+  let subscribed: { gateway: RuntimeGateway; listener: (value: any) => void } | null = null;
   try {
     const profile = profiles.get(run.agent_id);
     if (!profile) throw new Error("Agent profile not found. Open Agent settings and save this agent.");
@@ -263,7 +298,7 @@ async function execute(run: RunRow) {
     credentials.touch([snapshot.effectiveModel.credentialRef, ...snapshot.connectors.filter(c => c.enabled).map(c => c.secretRef)]);
     const assigned = machines.canAssign(snapshot.computer.machineId, run.agent_id);
     event(run.id, "run.started", { runId: run.id, agentId: run.agent_id, machineId: assigned.id, machineName: assigned.name });
-    event(run.id, "profile.applied", { revision: snapshot.revision, model: snapshot.effectiveModel, allowedTools: snapshot.allowedTools, computer: snapshot.computer });
+    event(run.id, "profile.applied", { revision: snapshot.revision, harness: snapshot.harness, model: snapshot.effectiveModel, allowedTools: snapshot.allowedTools, computer: snapshot.computer });
     if (assigned.id !== 'local') {
       const result = await executeRemote(run, snapshot);
       const current = store.getRun(run.id); if (current?.state === 'cancelled') return;
@@ -273,8 +308,31 @@ async function execute(run: RunRow) {
     }
     const priorGateway = gateways.get(run.agent_id);
     if (priorGateway) { await priorGateway.stop(); gateways.delete(run.agent_id); }
-    if (!coordinationSockets.has(run.agent_id)) coordinationSockets.set(run.agent_id, coordinationSocket(join(root, 'agents', run.agent_id, 'managed'), run.agent_id, (req, res) => { server.emit('request', req, res); }));
-    await coordinationSockets.get(run.agent_id);
+    if (snapshot.computer.access !== 'direct') await harnessInstaller.ensure(snapshot.harness);
+    if (store.getRun(run.id)?.state === 'cancelled') return;
+    if (snapshot.harness !== 'hermes') {
+      const gateway = createCliGateway(root, snapshot, snapshot.effectiveModel, secrets);
+      gateways.set(run.agent_id, gateway);
+      gateway.on('log', (entry: { level?: string; message?: string }) => appendAgentLog(run.agent_id, entry));
+      const listener = (value: any) => mapHermesEvent(run, value); gateway.on('event', listener); subscribed = { gateway, listener };
+      await gateway.start();
+      if (store.getRun(run.id)?.state === 'cancelled') { await gateway.stop(); return; }
+      const session = await gateway.request('session.create');
+      if (store.getRun(run.id)?.state === 'cancelled') { await gateway.stop(); return; }
+      const sessionId = String(session.session_id);
+      store.setRun(run.id, { session_id: sessionId }); active.set(run.id, { gateway, sessionId });
+      const result = await gateway.submitPrompt(sessionId, run.prompt); active.delete(run.id);
+      if (store.getRun(run.id)?.state === 'cancelled') return;
+      const answer = String(result?.final_response || result?.text || '');
+      store.setRun(run.id, { state: 'completed', result: answer }); event(run.id, 'run.completed', { result: answer });
+      return;
+    }
+    let socket = coordinationSockets.get(run.agent_id);
+    if (!socket) {
+      socket = coordinationSocket(join(root, 'agents', run.agent_id, 'managed'), run.agent_id, (req, res) => { server.emit('request', req, res); });
+      coordinationSockets.set(run.agent_id, socket);
+    }
+    const coordination = await socket;
     if (store.getRun(run.id)?.state === 'cancelled') return;
     const native = snapshot.computer.access === 'direct';
     // A container agent reached the coordinator only over the unix socket in its managed mount.
@@ -284,7 +342,7 @@ async function execute(run: RunRow) {
     // from off the machine -- with the host URL behind it, exactly as a paired runner already
     // does for its own containers. The container needs the control token either way.
     prepareProfile(root, snapshot, snapshot.effectiveModel, secrets, agentToken(run.agent_id), run.id, native
-      ? { cwd: join(root, 'shared'), coordinationCommand: join(import.meta.dirname, 'hermes', 'coordination.mjs'), controlSocket: join(root, 'agents', run.agent_id, 'managed', 'coord.sock') }
+      ? { cwd: join(root, 'shared'), coordinationCommand: join(import.meta.dirname, 'hermes', 'coordination.mjs'), controlSocket: coordination.socketPath }
       : { controlUrl: `http://host.docker.internal:${port}` });
     const gateway = await gatewayFor(run.agent_id, snapshot.allowedTools, snapshot.computer);
     const listener = (value: any) => mapHermesEvent(run, value); gateway.on("event", listener); subscribed = { gateway, listener };
@@ -300,7 +358,7 @@ async function execute(run: RunRow) {
     const answer = String(result?.text || result?.final_response || result?.message || "");
     store.setRun(run.id, { state: "completed", result: answer }); event(run.id, "run.completed", { result: answer });
   } catch (error) {
-    active.delete(run.id); const message = error instanceof Error ? error.message : "Hermes execution failed.";
+    active.delete(run.id); const message = error instanceof Error ? error.message : "Agent harness execution failed.";
     const state = store.getRun(run.id)?.state === "cancelled" || remoteStopping.has(run.id) ? "cancelled" : (error as { interrupted?: boolean })?.interrupted ? "interrupted" : "failed";
     remoteStopping.delete(run.id);
     store.setRun(run.id, { state, error: message }); event(run.id, `run.${state}`, { error: message });
@@ -436,7 +494,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/v1/install/file') {
       const requested = String(url.searchParams.get('path') || '').replaceAll('\\', '/');
-      const allowed = new Set(['runtime/runner.mjs', 'runtime/hermes/Dockerfile', 'runtime/hermes/NOTICE.md', 'runtime/hermes/container-init.sh', 'runtime/hermes/coordination.mjs', 'runtime/hermes/inspect_runtime.py', 'runtime/hermes/managed_entry.py', 'runtime/hermes/extension/open_harness_policy.py', 'runtime/hermes/extension/pyproject.toml']);
+      const allowed = new Set(['runtime/runner.mjs', 'runtime/hermes/Dockerfile', 'runtime/hermes/NOTICE.md', 'runtime/hermes/container-init.sh', 'runtime/hermes/coordination.mjs', 'runtime/hermes/slack.mjs', 'runtime/hermes/inspect_runtime.py', 'runtime/hermes/managed_entry.py', 'runtime/hermes/extension/open_harness_policy.py', 'runtime/hermes/extension/pyproject.toml']);
       if (!allowed.has(requested)) return json(res, 404, { error: 'Runner file not found.' });
       const target = requested === 'runtime/runner.mjs' ? join(import.meta.dirname, 'runner.mjs') : join(import.meta.dirname, requested.slice('runtime/'.length));
       if (!existsSync(target)) return json(res, 503, { error: 'The standalone runner bundle is unavailable. Run npm run runner:bundle on this source installation.' });
@@ -449,8 +507,17 @@ const server = createServer(async (req, res) => {
     if (runner && req.method === 'GET' && url.pathname === '/v1/runner/commands') return json(res, 200, { commands: machines.poll(runner) });
     const runnerCommand = url.pathname.match(/^\/v1\/runner\/commands\/([^/]+)\/(events|complete)$/);
     if (runner && runnerCommand && req.method === 'POST') {
-      const input = await body(req), commandId = runnerCommand[1];
-      if (runnerCommand[2] === 'complete') { const command = machines.command(commandId); machines.finish(runner, commandId, input.result || { error: input.error }, Boolean(input.error)); if (command?.agentId) void pump(); return json(res, 200, { ok: true }); }
+      const commandId = runnerCommand[1];
+      if (runnerCommand[2] === 'complete') {
+        const command = machines.command(commandId);
+        // A 20 MB file bundle grows when the runner encodes it as base64.
+        const exportLimit = command?.kind === 'export-agent' && command.machineId === runner ? 32_000_000 : undefined;
+        const input = await body(req, exportLimit);
+        machines.finish(runner, commandId, input.result || { error: input.error }, Boolean(input.error));
+        if (command?.agentId) void pump();
+        return json(res, 200, { ok: true });
+      }
+      const input = await body(req);
       const eventId = String(input.eventId || ''); if (!eventId) return json(res, 400, { error: 'Event ID is required.' });
       const claimedRunId = String(input.runId || '');
       if (machines.receiveEvent(runner, commandId, eventId, claimedRunId)) { const run = store.getRun(claimedRunId); if (run) mapHermesEvent(run, input.event); }
@@ -461,13 +528,18 @@ const server = createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/v1/health") return json(res, 200, { ok: true, runtime: await dockerStatusCached(), activeRuns: store.activeCount(), queuedRuns: store.listRuns().filter(run => run.state === "queued").length, secrets: secrets.names(), secretStorage: secrets.backend });
     if (req.method === 'GET' && url.pathname === '/v1/support-bundle') return json(res, 200, {
       generatedAt: new Date().toISOString(), version: APP_VERSION, hermes: { release: HERMES_RELEASE, commit: HERMES_COMMIT },
-      platform: { os: process.platform, arch: process.arch, node: process.version }, readiness: onboardingStatus(secrets.names(), root), machines: machines.list(),
+      platform: { os: process.platform, arch: process.arch, node: process.version }, readiness: await onboardingStatusAsync(secrets.names(), root), machines: machines.list(),
       agents: profiles.list().map(profile => ({ id: profile.id, revision: profile.revision, machineId: profile.computer.machineId, access: profile.computer.access, desktop: profile.computer.desktop })),
       recentRuns: store.listRuns(25).map(run => ({ id: run.id, agentId: run.agent_id, state: run.state, createdAt: run.created_at, updatedAt: run.updated_at, error: run.error })),
       credentials: credentials.rows().map(row => ({ ref: row.ref, label: row.label, provider: row.provider, present: credentials.present(row.ref), createdAt: row.created_at, updatedAt: row.updated_at, lastUsedAt: row.last_used_at })), secretStorage: secrets.backend, note: 'Secret values, prompts, messages, results, file contents, and model responses are excluded.',
     });
-    if (req.method === 'GET' && url.pathname === '/v1/onboarding/status') return json(res, 200, onboardingStatus(secrets.names(), root));
-    if (req.method === 'POST' && url.pathname === '/v1/onboarding/action') { const input = await body(req); return json(res, 200, await onboardingAction(input.action, secrets.names())); }
+    if (req.method === 'GET' && url.pathname === '/v1/onboarding/status') return json(res, 200, await onboardingStatusAsync(secrets.names(), root));
+    // Answers at once with the last probe; the job itself runs detached from this request.
+    if (req.method === 'POST' && url.pathname === '/v1/onboarding/action') {
+      const input = await body(req), { accepted, job } = setupJobs.start(input.action), status = await onboardingStatusAsync(secrets.names(), root);
+      if (!accepted) return json(res, 409, { ...status, error: `Wait for the current setup step to finish first (${job.action === 'prepare-runtime' ? 'setting up the agent runtime' : 'starting Docker'}).` });
+      return json(res, status.setupJob?.state === 'running' ? 202 : 200, status);
+    }
     if (req.method === 'POST' && url.pathname === '/v1/onboarding/model-test') {
       const input = await body(req), model = validateModel(input.model);
       if (process.env.OPEN_HARNESS_MOCK === '1') return json(res, 200, { ok: true, message: 'Model connection is ready.' });
@@ -502,6 +574,12 @@ const server = createServer(async (req, res) => {
       if (action === 'test') {
         const profile = input.agentId ? profiles.get(String(input.agentId)) || undefined : undefined, checked = machines.test(machineId, profile);
         if (!checked.ok || !profile || process.env.OPEN_HARNESS_MOCK === '1') return json(res, 200, checked);
+        if (profile.harness !== 'hermes') {
+          try {
+            if (machineId === 'local') { await harnessInstaller.ensure(profile.harness); validateComputerTarget(profile, machines.get(machineId).capabilities); return json(res, 200, { ok: true, message: 'The selected harness and computer access are ready.' }); }
+            return json(res, 200, await runnerProbe(profile, 'probe-runtime', { action: 'computer' }));
+          } catch (error) { return json(res, 200, { ok: false, message: error instanceof Error ? error.message : 'The selected harness is not ready on this computer.' }); }
+        }
         try {
           ensureProfileDirs(profile.id);
           const check = { action: 'computer', desktop: profile.computer.desktop };
@@ -550,19 +628,25 @@ const server = createServer(async (req, res) => {
       if (req.method === "GET") return json(res, 200, profiles.defaults());
       if (req.method === "PUT") { const input = await body(req); return json(res, 200, profiles.setDefaults(input.model, input.revision)); }
     }
-    const profileMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/(profile|credential|tools|models|connection-check|connector-check)$/);
+    if (req.method === 'GET' && url.pathname === '/v1/harnesses') return json(res, 200, { harnesses: HARNESS_CATALOG });
+    const profileMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/(profile|credential|tools|models|connection-check|connector-check|harness)$/);
     if (profileMatch) {
       const id = validId(decodeURIComponent(profileMatch[1])), action = profileMatch[2];
       const profile = profiles.get(id);
       if (action === 'profile' && req.method === 'PUT') {
         const input = await body(req); if (input.id !== id) throw new ProfileError('Profile ID does not match the selected agent.');
         const current = profiles.get(id), desired = validateProfile(input); if (machines.transferring(id)) throw new MachineError('This agent is already transferring. Wait for it to finish before editing its computer.', 409); machines.canAssign(desired.computer.machineId, id);
-        const moving = Boolean(current && current.computer.machineId !== desired.computer.machineId), saved = profiles.save(moving ? { ...desired, computer: current!.computer } : desired); ensureProfileDirs(id);
-        if (moving) { const pending = { ...desired, revision: saved.revision }; machines.reserve(desired.computer.machineId, id, desired.computer.reserveMachine); void performTransfer(machines.transfer(id, current!.computer.machineId, desired.computer.machineId, pending)); }
-        else machines.reserve(saved.computer.machineId, id, saved.computer.reserveMachine);
+        const moving = Boolean(current && current.computer.machineId !== desired.computer.machineId), saved = profiles.save(moving ? { ...current!, revision: desired.revision } : desired); ensureProfileDirs(id);
+        if (moving) { const pending = { ...desired, revision: saved.revision }; machines.reserve(desired.computer.machineId, id, desired.computer.reserveMachine); requestHarnessInstall(pending); void performTransfer(machines.transfer(id, current!.computer.machineId, desired.computer.machineId, pending)); }
+        else { machines.reserve(saved.computer.machineId, id, saved.computer.reserveMachine); requestHarnessInstall(saved); }
         return json(res, 200, profileResponse(saved));
       }
       if (!profile) return json(res, 404, { error: 'Agent profile not found.' });
+      if (action === 'harness' && req.method === 'GET') return json(res, 200, profileResponse(profile));
+      if (action === 'harness' && req.method === 'POST') {
+        if (profile.computer.access === 'direct') throw new ProfileError('Automatic harness installation uses an isolated workspace. Choose Private workspace in Computer settings, or install the Hermes host runtime and policy extension for direct access.');
+        requestHarnessInstall(profile, true); return json(res, 200, profileResponse(profile));
+      }
       if (action === 'credential' && req.method === 'PUT') {
         const input = await body(req);
         if (input.inherit) return json(res, 200, profileResponse(profiles.save({ ...profile, model: { ...profile.model, inherit: true } })));
@@ -572,6 +656,7 @@ const server = createServer(async (req, res) => {
       }
       if (action === 'profile' && req.method === 'GET') return json(res, 200, profileResponse(profile));
       if (action === 'tools' && req.method === 'GET') {
+        if (profile.harness !== 'hermes') return json(res, 200, cliHarnessTools(profile.harness));
         ensureProfileDirs(id);
         const catalog = profile.computer.machineId === 'local' ? await discoverTools(id, root, profile) : await runnerProbe(profile, 'probe-tools') as ToolCatalog;
         if (catalog.source === 'unavailable') {
@@ -589,6 +674,7 @@ const server = createServer(async (req, res) => {
         return json(res, 200, catalog);
       }
       if (action === 'models' && req.method === 'GET') {
+        if (profile.harness !== 'hermes') return json(res, 200, { models: [], error: 'Enter a model ID supported by the selected harness.' });
         try {
           if (profile.computer.machineId !== 'local') return json(res, 200, await runnerProbe(profile, 'probe-models'));
           if (!gateways.has(id)) { ensureProfileDirs(id); prepareProfile(root, profile, profiles.effective(profile), secrets, agentToken(id), 'catalog'); }
@@ -597,6 +683,7 @@ const server = createServer(async (req, res) => {
       }
       if (action === 'connection-check' && req.method === 'POST') {
         const input = await body(req), model = validateModel(input.model);
+        if (profile.harness !== 'hermes') return json(res, 200, { ok: false, message: 'This harness checks model authentication when a task starts. Save its provider credential and model, then run a task.' });
         if (model.credentialRef && !secrets.has(model.credentialRef)) return json(res, 200, { ok: false, message: `Add the ${model.credentialRef} credential first.` });
         if (process.env.OPEN_HARNESS_MOCK === '1') return json(res, 200, { ok: true, message: 'Deterministic test connection is ready.' });
         const endpoints: Record<string,string> = { xai: 'https://api.x.ai/v1', openrouter: 'https://openrouter.ai/api/v1', openai: 'https://api.openai.com/v1' };
@@ -612,6 +699,10 @@ const server = createServer(async (req, res) => {
         const { validateProfile } = await import('./profiles');
         const tested = validateProfile({ ...profile, connectors: [candidate] }).connectors[0];
         if (tested.secretRef && !secrets.has(tested.secretRef)) return json(res, 200, { status: 'missing_credentials', error: `Add secret ${tested.secretRef}.`, tools: [] });
+        if (tested.kind === 'slack') {
+          const result = process.env.OPEN_HARNESS_MOCK === '1' ? { ok: true, message: 'Mock Slack credential check passed. No request was sent to Slack.' } : await checkSlackCredential(secrets.environment()[tested.secretRef] || '');
+          return json(res, 200, { status: result.ok ? 'authenticated' : 'failed', message: result.message, ...(result.ok ? {} : { error: result.message }), tools: result.ok ? slackToolCatalog(tested.name) : [] });
+        }
         try {
           ensureProfileDirs(id);
           const result = process.env.OPEN_HARNESS_MOCK === '1' ? { status: 'connected', tools: [{ name: 'lookup', description: 'Mock connected tool' }] } : profile.computer.machineId === 'local' ? await runtimeProbe(ensureContainer(id, root, profile.computer), { action: 'mcp', command: tested.command, args: tested.args, env: tested.secretRef ? { [tested.secretRef]: secrets.environment()[tested.secretRef] } : {} }) : await runnerProbe(profile, 'probe-runtime', { action: 'mcp', command: tested.command, args: tested.args, env: tested.secretRef ? { [tested.secretRef]: secrets.environment()[tested.secretRef] } : {} });
@@ -651,7 +742,11 @@ const server = createServer(async (req, res) => {
         if (Array.isArray(agent.memory) && agent.memory.length) writeFileSync(join(profile, "MEMORY.md"), agent.memory.map((item: unknown) => `- ${String(item)}`).join("\n") + "\n", { mode: 0o600 });
       }
       for (const conversation of input.conversations || []) store.db.prepare("INSERT OR IGNORE INTO conversations(id,agent_id,title,legacy_json,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(conversation.id, conversation.agentId, conversation.title, JSON.stringify(conversation), conversation.updatedAt || new Date().toISOString(), conversation.updatedAt || new Date().toISOString());
-      for (const file of input.files || []) { const target = join(root, "shared", String(file.name).replace(/[^a-zA-Z0-9._ -]/g, "_")); writeFileSync(target, String(file.content).slice(0, 1_000_000)); }
+      for (const file of input.files || []) {
+        const target = join(root, "shared", String(file.name).replace(/[^a-zA-Z0-9._ -]/g, "_"));
+        try { writeFileSync(target, String(file.content).slice(0, 1_000_000), { flag: "wx", mode: 0o600 }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      }
       writeFileSync(join(root, "browser-v1-backup.json"), JSON.stringify(input, null, 2), { mode: 0o600 });
       return json(res, 200, { migrated: true });
     }
@@ -710,9 +805,15 @@ const server = createServer(async (req, res) => {
       if (req.method === "GET") return json(res, 200, { credentials: credentialRecords(), backend: credentials.backend });
       if (req.method === "POST") { const input = await body(req); return json(res, 201, credentialRecord(credentials.create(input))); }
     }
-    const credentialMatch = url.pathname.match(/^\/v1\/credentials\/([^/]+)(?:\/(value))?$/);
+    const credentialMatch = url.pathname.match(/^\/v1\/credentials\/([^/]+)(?:\/(value|check))?$/);
     if (credentialMatch) {
       const ref = decodeURIComponent(credentialMatch[1]), action = credentialMatch[2];
+      if (action === "check" && req.method === "POST") {
+        const credential = credentials.row(ref);
+        if (credential.provider !== 'slack') throw new CredentialError('Connection checks are available for Slack credentials.');
+        if (!credentials.present(ref)) throw new CredentialError('This credential’s value is missing. Replace it before checking the connection.', 409);
+        return json(res, 200, process.env.OPEN_HARNESS_MOCK === '1' ? { ok: true, message: 'Mock Slack credential check passed. No request was sent to Slack.' } : await checkSlackCredential(secrets.environment()[ref]));
+      }
       if (action === "value" && req.method === "POST") { const input = await body(req); return json(res, 200, credentialRecord(credentials.rotate(ref, input.value))); }
       if (action) return json(res, 405, { error: "Unsupported credential action." });
       if (req.method === "GET") return json(res, 200, credentialRecord(credentials.row(ref)));
@@ -732,7 +833,29 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true, name: row.ref });
     }
     if (/^\/v1\/agents\/[^/]+\/connectors/.test(url.pathname)) return json(res, 410, { error: 'Connection settings moved into Agent settings. Reload the app.' });
-    if (url.pathname === "/v1/files") { const { scope, dir } = workspaceDir(url); mkdirSync(dir, { recursive: true }); if (req.method === "GET") { const name = url.searchParams.get("name"); if (name) { const target = safeFile(dir, name); if (!existsSync(target)) return json(res, 404, { error: "File not found." }); const encoding = isText(name) ? "utf8" : "base64"; return json(res, 200, { name, content: readFileSync(target, encoding), encoding, mimeType: mimeType(name), scope }); } return json(res, 200, { files: listFiles(dir), scope }); } if (req.method === "POST") { const input = await body(req), content = String(input.content || ""), encoding = input.encoding === "base64" ? "base64" : "utf8", bytes = encoding === "base64" ? Buffer.byteLength(content, "base64") : Buffer.byteLength(content); if (bytes > 1_000_000) return json(res, 413, { error: "Files are limited to 1 MB." }); const target = safeFile(dir, String(input.name || "")); writeFileSync(target, content, { encoding, mode: 0o600 }); return json(res, 201, { name: input.name, scope }); } if (req.method === "DELETE") { const target = safeFile(dir, String(url.searchParams.get("name") || "")); if (existsSync(target)) unlinkSync(target); return json(res, 200, { ok: true }); } }
+    if (url.pathname === "/v1/files") {
+      const { scope, dir } = workspaceDir(url);
+      mkdirSync(dir, { recursive: true });
+      if (req.method === "GET") { const name = url.searchParams.get("name"); if (name) { const target = safeFile(dir, name); if (!existsSync(target)) return json(res, 404, { error: "File not found." }); const encoding = isText(name) ? "utf8" : "base64"; return json(res, 200, { name, content: readFileSync(target, encoding), encoding, mimeType: mimeType(name), scope }); } return json(res, 200, { files: listFiles(dir), scope }); }
+      if (req.method === "POST") {
+        const input = await body(req), name = String(input.name || ""), target = safeFile(dir, name);
+        const content = String(input.content || ""), encoding = input.encoding === "base64" ? "base64" : "utf8";
+        if (Buffer.byteLength(content, encoding) > 1_000_000) return json(res, 413, { error: "Files are limited to 1 MB." });
+        if (input.createOnly === true && !existsSync(target) && readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).length >= 40) {
+          return json(res, 409, { error: "The workspace already has 40 files. Remove a file to add another." });
+        }
+        try {
+          writeFileSync(target, content, { encoding, mode: 0o600, flag: input.createOnly === true ? "wx" : "w" });
+        } catch (error) {
+          if (input.createOnly === true && (error as NodeJS.ErrnoException).code === "EEXIST") {
+            return json(res, 409, { error: `A file named ${name} already exists. Rename the upload first.` });
+          }
+          throw error;
+        }
+        return json(res, 201, { name, scope });
+      }
+      if (req.method === "DELETE") { const target = safeFile(dir, String(url.searchParams.get("name") || "")); if (existsSync(target)) unlinkSync(target); return json(res, 200, { ok: true }); }
+    }
     if (req.method === "GET" && url.pathname === "/v1/routines") return json(res, 200, { routines: store.db.prepare("SELECT * FROM schedules ORDER BY created_at DESC").all() });
     if (req.method === "POST" && url.pathname === "/v1/routines") { const input = await body(req), stamp = new Date(), id = crypto.randomUUID(), minutes = Math.max(1, Number(input.intervalMinutes || 60)); const next = new Date(stamp.getTime() + minutes * 60000).toISOString(); store.db.prepare("INSERT INTO schedules(id,agent_id,name,prompt,interval_minutes,timezone,enabled,next_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run(id, input.agentId, input.name, input.prompt, minutes, input.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone, 1, next, stamp.toISOString(), stamp.toISOString()); return json(res, 201, { id, nextRunAt: next }); }
     // A routine with a typo, a wrong agent, or a runaway interval could previously only

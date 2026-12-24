@@ -2,9 +2,13 @@
 
 ## Trust model
 
-Open Harness is built for a single trusted operator, or a small trusted team, self-hosting on infrastructure they control. It is not multi-tenant and provides no isolation between different human operators of the same coordinator. Anyone who can reach the coordinator's port, or who can run code as the OS user running the coordinator or a runner, has full operator-level access: they can create runs, read and write every agent's private files, and read stored model credentials.
+Open Harness is a single-operator service. The operator can create runs, configure credentials, share workspace folders, and manage every agent. Each named agent runs headlessly in a container. Its worker receives the credentials referenced by the saved run profile.
 
-The dashboard bootstrap token (served from `/v1/bootstrap`) is the clearest expression of this: it authorizes arbitrary run creation, host-path container mounts, and direct OS-account execution. It is served only to callers presenting a loopback `Host` header, specifically because a same-origin check alone cannot distinguish a local browser from a DNS-rebinding attacker. Setting `OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD=1` disables that check; it is a deliberate, opt-in trust decision for operators who put their own authenticated reverse proxy in front of the dashboard, not a bug if you encounter it enabled.
+The native service binds to loopback by default. Issuing an operator token through `/v1/bootstrap` requires a loopback socket peer and loopback Host, or an existing operator bearer credential. The optional dashboard uses a signed, HTTP-only session cookie and checks form mutations. Proxies must protect the dashboard and preserve the external Host. A paired worker gets its own revocable credential and RSA public key. Agent coordination uses a credential scoped to one agent and run, verified against the saved tool grants.
+
+An operator can grant a worker permission to launch a particular named agent. Each launch, status report, and reattachment requires the assigned machine identity and its current agent grant. The terminal client uses an owner-only Unix socket. Moving an agent invalidates its previous launch grant and ChatGPT plan binding.
+
+ChatGPT registration and refresh credentials live in the worker's private state, outside the agent workspace. A plan run receives a short-lived credential through the Codex app-server protocol. Claude Code handles its own login in a terminal home scoped to the agent's current launch grant. A replacement grant starts with a fresh home, including when the agent returns to a previous machine. The Docker TTY carries Claude's input and output directly to the operator. The coordinator records session lifecycle and excludes terminal contents from its event history. Protect full worker-state backups as credentials.
 
 ## Isolation boundaries
 
@@ -12,9 +16,7 @@ The dashboard bootstrap token (served from `/v1/bootstrap`) is the clearest expr
 
 **Selected folders**: mounts only the host folders an operator names into the container, honoring the read-only/read-write setting chosen for each. A folder mounted read-write is fully writable by that agent.
 
-**Direct computer access**: runs Hermes directly under the runner's OS account, with no container boundary at all. This is an explicit, opt-in trade of isolation for host-native capability (screen, accessibility APIs, an existing desktop session). Anything reachable by the OS account running the runner is reachable by the agent. Treat a runner configured this way as fully trusted, equivalent to giving the agent a shell as that user.
-
-**The self-hosted Docker Compose stack** (`compose.yaml`) runs a `docker:*-dind` sidecar with `privileged: true` and no TLS (`DOCKER_TLS_CERTDIR: ""`), reachable only from the `open-harness` coordinator container over the compose-internal network. That coordinator container is therefore equivalent to root on the host it runs on. Do not add other services to that compose network, and do not expose the `docker` service's port beyond it.
+**Self-hosted Docker Compose.** The privileged Docker-in-Docker service owns the private engine. The coordinator connects through a shared Unix socket. Agent containers receive only their managed paths, the shared workspace, and any folders selected by the operator. Protect the engine, state volumes and backups as operator-level assets.
 
 ## The Hermes pin
 
@@ -24,9 +26,9 @@ Open Harness vendors a specific pinned commit of [Hermes Agent](https://github.c
 
 Please report suspected vulnerabilities privately through [GitHub Security Advisories](https://github.com/sflow-hub/OPEN-HARNESS/security/advisories/new) for this repository, rather than as a public issue. We'll acknowledge receipt and work with you on a fix and disclosure timeline before any public detail is published.
 
-**In scope**: authentication/authorization bypass (including anything that defeats the loopback bootstrap check without the documented opt-out), container escape or filesystem-isolation failures in the default per-agent-container mode, incomplete process-tree termination that leaves agent-spawned processes running after a stop, secret or credential leakage (including via logs, exports, or the Docker build context), and cross-run or cross-agent event forgery (a paired runner or agent affecting a run or agent it shouldn't be able to reach).
+Reports in scope include bypassing the bootstrap or session checks, escaping an agent container, leaving agent processes running after a confirmed stop, exposing credentials through logs or exports, and allowing a worker or agent to act on another agent’s run.
 
-**Out of scope**: behavior that only follows from an operator having deliberately enabled a documented escape hatch (`OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD=1`, Direct Computer Access, a read-write Selected Folder), and the absence of multi-tenant isolation, since none is claimed.
+An operator who grants a read-write folder gives the agent permission to change its contents. Open Harness assumes one trusted operator per workspace.
 
 ## Supported versions
 

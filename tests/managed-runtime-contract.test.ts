@@ -13,7 +13,7 @@ import { DEFAULT_BOARD, DEFAULT_COMPUTER, HANDOFF_TOOL, MCP_PREFIX, mcpServerOf,
 
 const model: ModelChoice = { provider: 'custom', model: 'some-model', credentialRef: 'SOME_KEY', baseUrl: 'http://localhost:9/v1' };
 const profile: AgentProfile = {
-  id: 'contract', revision: 1, name: 'Contract', role: 'test', description: '', tone: 0,
+  id: 'contract', revision: 1, harness: 'hermes', name: 'Contract', role: 'test', description: '', tone: 0,
   prompt: { enabled: true, text: 'hi' }, model: { ...model, inherit: false },
   allowedTools: ['terminal'], board: { ...DEFAULT_BOARD }, connectors: [],
   computer: { ...DEFAULT_COMPUTER, resources: { ...DEFAULT_COMPUTER.resources } },

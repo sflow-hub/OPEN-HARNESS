@@ -17,7 +17,9 @@ jobs:
       - name: Require the tag to point at main
         run: test "$GITHUB_SHA" = "$(git rev-parse origin/main)"
       - name: Require the tag to match the application version
-        run: test "$GITHUB_REF_NAME" = "v$(node -p \"require('./package.json').version\")"
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          test "$GITHUB_REF_NAME" = "v$version"
       - uses: actions/setup-node@v4
         with:
           node-version: 22.13.0
@@ -25,11 +27,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Install Linux build libraries
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npm test
       - run: npm run typecheck
       - run: npm run lint
+      - run: cargo test --locked --workspace
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
@@ -56,12 +62,20 @@ jobs:
           cleanup() { docker compose down -v; }
           trap cleanup EXIT
           docker compose up -d --build
-          for attempt in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null; then break; fi
-            if [ "$attempt" = 60 ]; then docker compose logs open-harness; exit 1; fi
+
+          for attempt in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:4317/api/health >/dev/null; then break; fi
+            if [ "$attempt" = 90 ]; then docker compose logs open-harness docker; exit 1; fi
             sleep 2
           done
-          test "$(curl -sS -o /tmp/remote-bootstrap.json -w '%{http_code}' -H 'Host: agents.example.com' http://127.0.0.1:3000/api/local/v1/bootstrap)" = 403
+          docker compose exec -T open-harness sh -ec 'test "$(stat -c %u:%g:%a /data)" = "1000:1000:700"; docker info >/dev/null'
+          docker compose exec -T docker sh -ec 'test "$(stat -c %u:%g:%a /run/open-harness-docker)" = 0:1000:710; test "$(stat -c %g /run/open-harness-docker/docker.sock)" = 1000; ! netstat -lnt | grep -Eq ":(2375|2376) "'
+          # Bridge/NAT peers must not receive a bootstrap token without authentication.
+          # Do not trust Host/X-Forwarded-* alone — require a real loopback peer or operator token.
+          test "$(curl -sS -o /tmp/remote-bootstrap.json -w '%{http_code}' -H 'Host: agents.example.com' http://127.0.0.1:4317/v1/bootstrap)" = 403
+          token="$(docker compose exec -T open-harness open-harness token)"
+          test -n "$token"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${token}" -H 'Host: agents.example.com' http://127.0.0.1:4317/v1/bootstrap)" = 200
 
   hermes-image:
     needs: verify
@@ -75,7 +89,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: runtime/hermes/Dockerfile
+          file: runtime/hermes/Dockerfile.headless
           load: true
           tags: open-harness-hermes:release-candidate
           cache-from: type=gha
@@ -96,9 +110,9 @@ jobs:
       - name: Publish scanned Hermes image
         run: |
           docker tag open-harness-hermes:release-candidate ghcr.io/${{ github.repository_owner }}/open-harness-hermes:${{ github.ref_name }}
-          docker tag open-harness-hermes:release-candidate ghcr.io/${{ github.repository_owner }}/open-harness-hermes:2026.9.11
+          docker tag open-harness-hermes:release-candidate ghcr.io/${{ github.repository_owner }}/open-harness-hermes:2026.9.11-headless-1
           docker push ghcr.io/${{ github.repository_owner }}/open-harness-hermes:${{ github.ref_name }}
-          docker push ghcr.io/${{ github.repository_owner }}/open-harness-hermes:2026.9.11
+          docker push ghcr.io/${{ github.repository_owner }}/open-harness-hermes:2026.9.11-headless-1
 
   publish:
     needs: [verify, hermes-image]
@@ -113,8 +127,14 @@ jobs:
         with:
           node-version: 22.13.0
           cache: npm
-      - run: npm ci --ignore-scripts
+      - uses: dtolnay/rust-toolchain@1.89.0
       - run: npm run release:package -- release-assets
+      - name: Verify the shipped sources
+        run: |
+          mkdir package-check
+          tar -xzf release-assets/open-harness-self-hosted-*.tar.gz -C package-check --strip-components=1
+          cargo build --manifest-path package-check/Cargo.toml --workspace --locked
+          docker compose -f package-check/compose.yaml config --quiet
       - name: Create checksums
         working-directory: release-assets
         run: sha256sum open-harness-self-hosted-*.tar.gz > SHA256SUMS.txt

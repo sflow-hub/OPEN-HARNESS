@@ -3,7 +3,7 @@
 export type CredentialUse =
   | { kind: 'workspace-default' }
   | { kind: 'agent-model'; agentId: string; agentName: string }
-  | { kind: 'agent-connector'; agentId: string; agentName: string; connectorName: string; enabled: boolean };
+  | { kind: 'agent-connector'; agentId: string; agentName: string; connectorName: string; connectorKind?: 'slack'; enabled: boolean };
 export type CredentialUsage = { uses: CredentialUse[]; agentCount: number; activeRuns: number };
 export type CredentialRecord = {
   ref: string; label: string; provider: string;
@@ -26,6 +26,7 @@ export const WELL_KNOWN: Record<string, { label: string; provider: string }> = {
   OPENAI_API_KEY: { label: 'OpenAI API key', provider: 'openai' },
   OPENROUTER_API_KEY: { label: 'OpenRouter API key', provider: 'openrouter' },
   ANTHROPIC_API_KEY: { label: 'Anthropic API key', provider: 'anthropic' },
+  SLACK_BOT_TOKEN: { label: 'Slack bot token', provider: 'slack' },
   MODEL_API_KEY: { label: 'Model API key', provider: '' },
 };
 
@@ -67,6 +68,7 @@ export const CREDENTIAL_PROVIDERS: Array<{ id: string; label: string }> = [
   { id: 'openai', label: 'OpenAI' },
   { id: 'openrouter', label: 'OpenRouter' },
   { id: 'anthropic', label: 'Anthropic' },
+  { id: 'slack', label: 'Slack' },
   { id: 'local', label: 'Local / custom server' },
   { id: 'custom', label: 'Custom' },
 ];

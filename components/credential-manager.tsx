@@ -26,6 +26,16 @@ export default function CredentialManager({ client, onClose, onChanged, provider
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [checks, setChecks] = useState<Record<string, string>>({});
+
+  const checkSlack = async (ref: string) => {
+    setBusy(true); setChecks(current => ({ ...current, [ref]: "Checking Slack credential…" }));
+    try {
+      const result = await client.request<{ ok: boolean; message: string }>(`/v1/credentials/${encodeURIComponent(ref)}/check`, { method: "POST" });
+      setChecks(current => ({ ...current, [ref]: result.message }));
+    } catch (cause) { setChecks(current => ({ ...current, [ref]: cause instanceof Error ? cause.message : "Could not check this Slack credential." })); }
+    finally { setBusy(false); }
+  };
 
   const refresh = useCallback(async () => {
     const result = await client.request<CredentialList>("/v1/credentials");
@@ -45,6 +55,7 @@ export default function CredentialManager({ client, onClose, onChanged, provider
       if (draft.mode === "create") await client.request("/v1/credentials", { method: "POST", body: JSON.stringify({ label: draft.label, provider: draft.provider, value: draft.value }) });
       else if (draft.mode === "rotate") await client.request(`/v1/credentials/${encodeURIComponent(draft.ref!)}/value`, { method: "POST", body: JSON.stringify({ value: draft.value }) });
       else await client.request(`/v1/credentials/${encodeURIComponent(draft.ref!)}`, { method: "PUT", body: JSON.stringify({ label: draft.label, provider: draft.provider }) });
+      if (draft.ref) setChecks(current => ({ ...current, [draft.ref!]: "" }));
       await refresh(); setDraft(null);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not save this credential."); }
     finally { setBusy(false); }
@@ -63,14 +74,16 @@ export default function CredentialManager({ client, onClose, onChanged, provider
     finally { setBusy(false); }
   };
 
-  const others = items.filter(item => item.ref !== pending?.ref);
+  const needsSlack = items.some(item => item.ref === pending?.ref && item.provider === "slack") || pending?.usage.uses.some(use => use.kind === "agent-connector" && use.connectorKind === "slack");
+  const others = items.filter(item => item.ref !== pending?.ref && (!needsSlack || (item.provider === "slack" && item.present)));
   const fields = draft && <div className="profile-advanced credential-draft">
     <strong>{draft.mode === "create" ? "Add a credential" : draft.mode === "rotate" ? `Replace the value for ${draft.label}` : `Rename ${draft.label}`}</strong>
     {draft.mode !== "rotate" && <div className="profile-two-columns">
       <label>Name<input autoFocus maxLength={CREDENTIAL_LABEL_MAX} value={draft.label} onChange={event => setDraft(value => value && ({ ...value, label: event.target.value }))} placeholder="Work xAI key" autoComplete="off" /></label>
       <label>Provider<select value={draft.provider} onChange={event => setDraft(value => value && ({ ...value, provider: event.target.value }))}>{CREDENTIAL_PROVIDERS.map(option => <option value={option.id} key={option.id || "any"}>{option.label}</option>)}</select></label>
     </div>}
-    {draft.mode !== "rename" && <label>Value<input type="password" autoFocus={draft.mode === "rotate"} value={draft.value} onChange={event => setDraft(value => value && ({ ...value, value: event.target.value }))} placeholder="Paste the key — it is never shown again" autoComplete="new-password" /></label>}
+    {draft.provider === "slack" && <p className="profile-help">Use the Bot User OAuth Token from your <a href="https://api.slack.com/apps" target="_blank" rel="noreferrer">Slack app</a>, starting with xoxb-. Install the app in your workspace first. Save it here, then choose it in Agent settings → Tools &amp; connections → Slack. <a href="https://docs.slack.dev/authentication/tokens/" target="_blank" rel="noreferrer">Slack token setup</a></p>}
+    {draft.mode !== "rename" && <label>Value<input type="password" autoFocus={draft.mode === "rotate"} value={draft.value} onChange={event => setDraft(value => value && ({ ...value, value: event.target.value }))} placeholder={draft.provider === "slack" ? "xoxb-…" : "Paste the key — it is never shown again"} autoComplete="new-password" /></label>}
     <div className="profile-actions">
       <button className="subtle-button" disabled={busy} onClick={() => setDraft(null)}>Cancel</button>
       <button className="light-button" disabled={busy || (draft.mode !== "rotate" && !draft.label.trim()) || (draft.mode !== "rename" && !draft.value.trim())} onClick={() => void save()}>{busy ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />} {draft.mode === "create" ? "Save credential" : draft.mode === "rotate" ? "Replace value" : "Save name"}</button>
@@ -81,13 +94,13 @@ export default function CredentialManager({ client, onClose, onChanged, provider
     <section className="modal credential-modal" role="dialog" aria-modal="true" aria-labelledby="credential-title" onClick={event => event.stopPropagation()}>
       <div className="modal-heading">
         <div><div className="eyebrow">KEYS AND TOKENS</div><h2 id="credential-title">Saved credentials</h2></div>
-        <button aria-label="Close saved credentials" onClick={onClose}><X size={19} /></button>
+        <button aria-label="Close saved credentials" disabled={busy} onClick={onClose}><X size={19} /></button>
       </div>
       <p className="profile-help">Stored in this computer&rsquo;s {backend || "protected credential store"}. Values are never shown again, never sent back to this page, and are left out of exports and diagnostics.</p>
       {error && <div className="task-error" role="alert">{error}</div>}
 
       {loading ? <div className="credential-empty"><LoaderCircle className="spin" size={20} /></div>
-        : !items.length ? <div className="credential-empty"><KeyRound size={26} /><p>No saved credentials yet. Add one to connect a model.</p></div>
+        : !items.length ? <div className="credential-empty"><KeyRound size={26} /><p>No saved credentials yet. Add one to connect a model or Slack.</p></div>
         : <div className="credential-list">{items.map(item => <article className={`credential-row ${item.present ? "" : "absent"}`} key={item.ref}>
             <div>
               <strong>{item.label}</strong>
@@ -99,8 +112,10 @@ export default function CredentialManager({ client, onClose, onChanged, provider
               </div>
               {!item.present && <p className="computer-warning"><CircleAlert size={13} /> The value is missing from the credential store. Replace it to use this credential again.</p>}
               <span className={`credential-usage ${item.usage.agentCount || item.usage.uses.length ? "" : "idle"}`}>{summarizeUsage(item.usage)}</span>
+              {checks[item.ref] && <p className="profile-help" role="status">{checks[item.ref]}</p>}
             </div>
             <div className="credential-actions">
+              {item.provider === "slack" && <button className="subtle-button" disabled={busy || !item.present} onClick={() => void checkSlack(item.ref)}>Test Slack credential</button>}
               <button className="subtle-button" disabled={busy} onClick={() => { setError(""); setDraft({ mode: "rotate", ref: item.ref, label: item.label, provider: item.provider, value: "" }); }}><RefreshCw size={13} /> Replace</button>
               <button className="subtle-button" disabled={busy} onClick={() => { setError(""); setDraft({ mode: "rename", ref: item.ref, label: item.label, provider: item.provider, value: "" }); }}><Pencil size={13} /> Rename</button>
               <button className="profile-icon-button danger-text" disabled={busy} aria-label={`Delete ${item.label}`} title={`Delete ${item.label}`} onClick={() => void remove(item.ref)}><Trash2 size={14} /></button>

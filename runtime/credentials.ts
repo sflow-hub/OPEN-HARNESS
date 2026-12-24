@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { SecretStore } from './secrets';
+import { normalizeSlackBotToken } from './slack';
 import { CREDENTIAL_LABEL_MAX, CREDENTIAL_REF, CREDENTIAL_REF_LEGACY, labelFromRef, refFromLabel, WELL_KNOWN, type CredentialDraft } from '../lib/credentials';
 
 export class CredentialError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
@@ -57,10 +58,11 @@ export class Credentials {
     if (provider && !/^[a-z0-9][a-z0-9_-]{0,99}$/.test(provider)) throw new CredentialError('Invalid provider.');
     return provider;
   }
-  private checkValue(input: unknown) {
+  private checkValue(input: unknown, provider = '') {
     const value = String(input ?? '');
     if (!value.trim()) throw new CredentialError('Paste the credential value.');
     if (value.length > VALUE_MAX) throw new CredentialError('That value is too long to store.');
+    if (provider === 'slack') { try { return normalizeSlackBotToken(value); } catch { throw new CredentialError('Paste a Slack bot token starting with xoxb- or xoxe.xoxb-.'); } }
     return value;
   }
 
@@ -74,7 +76,7 @@ export class Credentials {
   present(ref: string) { return this.secrets.has(ref); }
 
   create(draft: CredentialDraft): CredentialRow {
-    const value = this.checkValue(draft.value), provider = this.checkProvider(draft.provider ?? WELL_KNOWN[String(draft.ref ?? '')]?.provider);
+    const provider = this.checkProvider(draft.provider ?? WELL_KNOWN[String(draft.ref ?? '')]?.provider), value = this.checkValue(draft.value, provider);
     const label = this.checkLabel(draft.label || labelFromRef(String(draft.ref ?? '')));
     const ref = draft.ref ? String(draft.ref) : refFromLabel(label, candidate => this.has(candidate) || this.secrets.has(candidate));
     if (!CREDENTIAL_REF.test(ref)) throw new CredentialError('Credential references use uppercase letters, digits, and underscores, and are at most 64 characters.');
@@ -90,12 +92,16 @@ export class Credentials {
     const current = this.row(ref);
     const label = patch.label === undefined ? current.label : this.checkLabel(patch.label, ref);
     const provider = patch.provider === undefined ? current.provider : this.checkProvider(patch.provider);
+    if (provider === 'slack' && this.secrets.has(ref)) {
+      const original = this.secrets.environment()[ref], value = this.checkValue(original, provider);
+      if (value !== original) { this.secrets.set(ref, value); this.db.prepare('UPDATE credentials SET fingerprint=?,length=? WHERE ref=?').run(this.fingerprint(value), value.length, ref); }
+    }
     this.db.prepare('UPDATE credentials SET label=?,provider=?,updated_at=? WHERE ref=?').run(label, provider, new Date().toISOString(), ref);
     return this.row(ref);
   }
   rotate(ref: string, input: unknown): CredentialRow {
-    this.row(ref);
-    const value = this.checkValue(input);
+    const current = this.row(ref);
+    const value = this.checkValue(input, current.provider);
     this.secrets.set(ref, value);
     this.db.prepare('UPDATE credentials SET fingerprint=?,length=?,updated_at=? WHERE ref=?').run(this.fingerprint(value), value.length, new Date().toISOString(), ref);
     return this.row(ref);

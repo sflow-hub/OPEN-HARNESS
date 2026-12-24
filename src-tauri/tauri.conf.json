@@ -9,7 +9,7 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; base-uri 'none'; form-action 'self'"
     }
   },
   "plugins": {
@@ -28,10 +28,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/node"],
-    "resources": ["resources/bundle/**/*"],
+    "externalBin": ["binaries/open-harness"],
     "shortDescription": "Run personal AI agents on computers you control.",
-    "longDescription": "Open Harness gives every agent a configurable private workspace, selected folders, or direct computer access.",
+    "longDescription": "Manage named agents and run Hermes, Claude Code, Codex, OpenCode, Pi, or OpenHands headlessly in isolated workspaces.",
     "category": "DeveloperTool",
     "linux": { "appimage": { "bundleMediaFramework": false } },
     "windows": { "nsis": { "installMode": "currentUser" } }

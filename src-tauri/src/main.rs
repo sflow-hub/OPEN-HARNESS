@@ -1,53 +1,126 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{collections::HashMap, net::{TcpListener, TcpStream}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::{Duration, Instant}};
-use tauri::{menu::{Menu, MenuItem}, tray::TrayIconBuilder, webview::NewWindowResponse, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_shell::{process::{CommandChild, CommandEvent}, ShellExt};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    webview::NewWindowResponse,
+    Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
 use tauri_plugin_updater::UpdaterExt;
 
-/// A supervised Node process, plus a flag the event pump sets when it goes away.
-struct Supervised { name: &'static str, child: CommandChild, exited: Arc<AtomicBool> }
-
-struct RuntimeProcesses(Mutex<Vec<Supervised>>);
-
-fn free_port() -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
-    Ok(listener.local_addr().map_err(|error| error.to_string())?.port())
+/// One supervised native `open-harness` process, plus a flag the event pump sets when it exits.
+struct Supervised {
+    name: &'static str,
+    child: CommandChild,
+    exited: Arc<AtomicBool>,
 }
 
-fn wait_for_port(port: u16, timeout: Duration) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(300)).is_ok() { return true; }
-        thread::sleep(Duration::from_millis(150));
-    }
-    false
+struct RuntimeState {
+    processes: Mutex<Vec<Supervised>>,
+    port: Mutex<u16>,
 }
 
-/// The dashboard is served from loopback; anything else belongs in the user's browser.
-fn is_dashboard(url: &tauri::Url) -> bool {
-    !matches!(url.scheme(), "http" | "https")
-        || matches!(url.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1"))
+fn is_dashboard(url: &tauri::Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port_or_known_default() == Some(port)
 }
 
 fn open_externally(url: &tauri::Url) {
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return;
+    }
     if let Err(error) = open::that_detached(url.as_str()) {
         eprintln!("Could not open {url} in the browser: {error}");
     }
 }
 
-fn spawn_node(app: &tauri::App, name: &'static str, working_directory: &std::path::Path, args: &[String], env: HashMap<String, String>) -> Result<Supervised, String> {
-    let (mut receiver, child) = app.shell().sidecar("node").map_err(|error| error.to_string())?
-        .args(args).envs(env).current_dir(working_directory).spawn().map_err(|error| error.to_string())?;
+fn http_exchange(port: u16, request: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
+    .map_err(|error| error.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut body = String::new();
+    stream
+        .take(65_536)
+        .read_to_string(&mut body)
+        .map_err(|error| error.to_string())?;
+    Ok(body)
+}
+
+fn bootstrap_token(port: u16) -> Option<String> {
+    let response = http_exchange(
+        port,
+        &format!(
+            "GET /v1/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .ok()?;
+    let (_, body) = response.split_once("\r\n\r\n")?;
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    value.get("token")?.as_str().map(str::to_owned)
+}
+
+fn spawn_open_harness(
+    app: &tauri::App,
+    name: &'static str,
+    args: &[String],
+    env: HashMap<String, String>,
+) -> Result<(Supervised, mpsc::Receiver<u16>), String> {
+    let (mut receiver, child) = app
+        .shell()
+        .sidecar("open-harness")
+        .map_err(|error| error.to_string())?
+        .args(args)
+        .envs(env)
+        .spawn()
+        .map_err(|error| error.to_string())?;
     let exited = Arc::new(AtomicBool::new(false));
     let flag = exited.clone();
+    let (ready, port) = mpsc::channel();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = receiver.recv().await {
             match event {
-                CommandEvent::Stdout(bytes) => println!("[{name}] {}", String::from_utf8_lossy(&bytes).trim_end()),
-                CommandEvent::Stderr(bytes) => eprintln!("[{name}] {}", String::from_utf8_lossy(&bytes).trim_end()),
-                // Without this the shutdown path below has no way to tell a process that
-                // stopped cleanly from one still working, and a crash would go unnoticed.
+                CommandEvent::Stdout(bytes) => {
+                    let line = String::from_utf8_lossy(&bytes);
+                    if let Some(port) = line
+                        .strip_prefix("Open Harness ")
+                        .and_then(|s| s.split_once(" serving http://127.0.0.1:"))
+                        .and_then(|(_, address)| address.split_whitespace().next())
+                        .and_then(|p| p.parse::<u16>().ok())
+                    {
+                        let _ = ready.send(port);
+                    }
+                    println!("[{name}] {}", line.trim_end());
+                }
+                CommandEvent::Stderr(bytes) => {
+                    eprintln!("[{name}] {}", String::from_utf8_lossy(&bytes).trim_end())
+                }
                 CommandEvent::Terminated(payload) => {
                     flag.store(true, Ordering::SeqCst);
                     eprintln!("[{name}] stopped with code {:?}", payload.code);
@@ -57,30 +130,55 @@ fn spawn_node(app: &tauri::App, name: &'static str, working_directory: &std::pat
         }
         flag.store(true, Ordering::SeqCst);
     });
-    Ok(Supervised { name, child, exited })
+    Ok((
+        Supervised {
+            name,
+            child,
+            exited,
+        },
+        port,
+    ))
 }
 
-/// Stop the Node processes the way the tray item promises: cleanly.
+/// Ask the coordinator to stop cleanly over loopback, then wait before force-killing.
 ///
-/// `CommandChild::kill` is SIGKILL, which the coordinator cannot trap — so killing it
-/// outright skips its shutdown handler and leaves agent containers running under
-/// `--restart unless-stopped`, to come back on every Docker start. Ask over stdin
-/// first (the coordinator listens when OPEN_HARNESS_STDIN_CONTROL=1), give it a few
-/// seconds, and only then fall back to killing whatever is left.
+/// The native binary does not listen on stdin. `CommandChild::kill` is SIGKILL and would skip
+/// worker cleanup, so prefer `/v1/shutdown` (loopback bootstrap + operator token) first.
 fn stop_runtime(handle: &tauri::AppHandle) {
-    let state = handle.state::<RuntimeProcesses>();
-    let Ok(mut children) = state.0.lock() else { return };
-    if children.is_empty() { return; }
-    for entry in children.iter_mut() {
-        if !entry.exited.load(Ordering::SeqCst) { let _ = entry.child.write(b"shutdown\n"); }
+    let state = handle.state::<RuntimeState>();
+    let Ok(mut children) = state.processes.lock() else {
+        return;
+    };
+    if children
+        .iter()
+        .all(|worker| worker.exited.load(Ordering::SeqCst))
+    {
+        return;
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && children.iter().any(|entry| !entry.exited.load(Ordering::SeqCst)) {
+    let port = state.port.lock().ok().map(|guard| *guard).unwrap_or(0);
+    if port != 0 {
+        if let Some(token) = bootstrap_token(port) {
+            let _ = http_exchange(port, &format!(
+                "POST /v1/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(225);
+    while Instant::now() < deadline
+        && children
+            .iter()
+            .any(|entry| !entry.exited.load(Ordering::SeqCst))
+    {
         thread::sleep(Duration::from_millis(100));
     }
     for entry in children.drain(..) {
-        if entry.exited.load(Ordering::SeqCst) { continue; }
-        eprintln!("{} did not stop in time; forcing it. Agent containers may still be running.", entry.name);
+        if entry.exited.load(Ordering::SeqCst) {
+            continue;
+        }
+        eprintln!(
+            "{} did not stop in time; forcing it. Agent containers may still be running.",
+            entry.name
+        );
         let _ = entry.child.kill();
     }
 }
@@ -88,75 +186,208 @@ fn stop_runtime(handle: &tauri::AppHandle) {
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(RuntimeProcesses(Mutex::new(Vec::new())))
+        .manage(RuntimeState {
+            processes: Mutex::new(Vec::new()),
+            port: Mutex::new(0),
+        })
         .setup(|app| {
-            let resource = app.path().resource_dir()?.join("resources").join("bundle");
-            let data = app.path().app_data_dir()?; std::fs::create_dir_all(&data)?;
-            let control_port = free_port().map_err(std::io::Error::other)?;
-            let app_port = free_port().map_err(std::io::Error::other)?;
-            let runtime_directory = resource.join("runtime");
-            let app_directory = resource.join("app");
-            let mut service_env = HashMap::new();
-            service_env.insert("OPEN_HARNESS_PORT".into(), control_port.to_string());
-            service_env.insert("OPEN_HARNESS_STATE_DIR".into(), data.to_string_lossy().into_owned());
-            service_env.insert("OPEN_HARNESS_STDIN_CONTROL".into(), "1".into());
-            // A desktop install must never inherit the deterministic test adapter
-            // from a shell or launcher environment. Installed chats are always live.
-            service_env.insert("OPEN_HARNESS_MOCK".into(), "0".into());
-            let service = spawn_node(app, "coordinator", &runtime_directory, &["service.mjs".into()], service_env).map_err(std::io::Error::other)?;
-            let mut web_env = HashMap::new(); web_env.insert("PORT".into(), app_port.to_string()); web_env.insert("HOST".into(), "127.0.0.1".into());
-            let web = spawn_node(app, "dashboard", &app_directory, &["server.js".into()], web_env).map_err(std::io::Error::other)?;
-            { let state = app.state::<RuntimeProcesses>(); state.0.lock().map_err(|_| std::io::Error::other("runtime lock failed"))?.extend([service, web]); }
-            if !wait_for_port(control_port, Duration::from_secs(30)) || !wait_for_port(app_port, Duration::from_secs(30)) {
-                return Err(std::io::Error::other("Open Harness could not start. Open the tray menu and choose Quit, then launch it again.").into());
-            }
-            let url = format!("http://127.0.0.1:{app_port}/?controlPort={control_port}").parse()?;
-            // The dashboard is a remote-origin page, so it has no Tauri bridge to call.
-            // Without these two handlers the webview silently swallows every target="_blank",
-            // which is what onboarding's "Install Docker" and "Get a key" links are — they
-            // look clickable and do nothing. Hand anything off-origin to the real browser.
+            let data = match std::env::var_os("OPEN_HARNESS_STATE_DIR")
+                .filter(|value| !value.is_empty())
+            {
+                Some(path) => std::path::PathBuf::from(path),
+                None => app.path().app_data_dir()?,
+            };
+            std::fs::create_dir_all(&data)?;
+            let shared = app.path().app_config_dir()?.join("shared-coordinator-port");
+            let control_port = match std::fs::read_to_string(&shared) {
+                Ok(value) => {
+                    let port = value.trim().parse::<u16>()?;
+                    if port == 0 || bootstrap_token(port).is_none() {
+                        return Err(std::io::Error::other(format!(
+                            "Start the shared Open Harness coordinator on loopback port {port} before opening the desktop app."
+                        )).into());
+                    }
+                    port
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let mut service_env = HashMap::new();
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Apps opened from Finder often lack both the Homebrew and Docker Desktop CLI paths.
+                        let path = std::env::var_os("PATH")
+                            .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+                        let mut paths: Vec<_> = std::env::split_paths(&path).collect();
+                        for candidate in [
+                            "/opt/homebrew/bin",
+                            "/usr/local/bin",
+                            "/Applications/Docker.app/Contents/Resources/bin",
+                        ] {
+                            let directory = std::path::PathBuf::from(candidate);
+                            if directory.is_dir() && !paths.contains(&directory) {
+                                paths.push(directory);
+                            }
+                        }
+                        service_env.insert(
+                            "PATH".into(),
+                            std::env::join_paths(paths)?.to_string_lossy().into_owned(),
+                        );
+                    }
+                    service_env.insert("OPEN_HARNESS_PORT".into(), "0".into());
+                    service_env.insert("OPEN_HARNESS_BIND".into(), "127.0.0.1".into());
+                    service_env.insert(
+                        "OPEN_HARNESS_STATE_DIR".into(),
+                        data.to_string_lossy().into_owned(),
+                    );
+                    // A desktop install must never inherit the deterministic test adapter
+                    // from a shell or launcher environment. Installed chats are always live.
+                    service_env.insert("OPEN_HARNESS_MOCK".into(), "0".into());
+                    let args = vec![
+                        "serve".into(),
+                        "--port".into(),
+                        "0".into(),
+                        "--bind".into(),
+                        "127.0.0.1".into(),
+                        "--state-dir".into(),
+                        data.to_string_lossy().into_owned(),
+                    ];
+                    let (service, ready) = spawn_open_harness(app, "coordinator", &args, service_env)
+                        .map_err(std::io::Error::other)?;
+                    let control_port = match ready.recv_timeout(Duration::from_secs(45)) {
+                        Ok(port) => port,
+                        Err(error) => {
+                            let _ = service.child.kill();
+                            return Err(std::io::Error::other(format!(
+                                "The coordinator could not start: {error}"
+                            ))
+                            .into());
+                        }
+                    };
+                    {
+                        let state = app.state::<RuntimeState>();
+                        *state
+                            .port
+                            .lock()
+                            .map_err(|_| std::io::Error::other("runtime lock failed"))? = control_port;
+                        state
+                            .processes
+                            .lock()
+                            .map_err(|_| std::io::Error::other("runtime lock failed"))?
+                            .push(service);
+                    }
+                    control_port
+                }
+                Err(error) => return Err(error.into()),
+            };
+            // The native binary serves the embedded dashboard on the same loopback port.
+            let url = format!("http://127.0.0.1:{control_port}/").parse()?;
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                // Also follow turns when attached to a coordinator with the older dashboard.
+                .initialization_script(include_str!("../../runtime/native/src/dashboard/conversation.js"))
                 .title("Open Harness")
                 .inner_size(1440.0, 960.0)
                 .min_inner_size(390.0, 640.0)
-                .on_new_window(move |url, _features| { if !is_dashboard(&url) { open_externally(&url); } NewWindowResponse::Deny })
+                .on_new_window(move |url, _features| {
+                    if !is_dashboard(&url, control_port) {
+                        open_externally(&url);
+                    }
+                    NewWindowResponse::Deny
+                })
                 .on_navigation(move |url| {
-                    // Keep the window itself on the dashboard: a stray external navigation
-                    // would strand the user with no back button and no address bar.
-                    if is_dashboard(url) { return true; }
+                    if is_dashboard(url, control_port) {
+                        return true;
+                    }
                     open_externally(url);
                     false
                 })
                 .build()?;
             let open = MenuItem::with_id(app, "open", "Open Open Harness", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit and stop local services", true, None::<&str>)?;
+            let quit = MenuItem::with_id(
+                app,
+                "quit",
+                "Quit and stop local services",
+                true,
+                None::<&str>,
+            )?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
-            TrayIconBuilder::new().icon(app.default_window_icon().cloned().unwrap()).menu(&menu).on_menu_event(|app, event| match event.id.as_ref() {
-                "open" => if let Some(window) = app.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); },
-                "quit" => { stop_runtime(app); app.exit(0); },
-                _ => {}
-            }).build(app)?;
-            if let (Some(endpoint), Some(pubkey)) = (option_env!("OPEN_HARNESS_UPDATE_ENDPOINT"), option_env!("OPEN_HARNESS_UPDATE_PUBKEY")) {
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().cloned().unwrap())
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        stop_runtime(app);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+            if let (Some(endpoint), Some(pubkey)) = (
+                option_env!("OPEN_HARNESS_UPDATE_ENDPOINT"),
+                option_env!("OPEN_HARNESS_UPDATE_PUBKEY"),
+            ) {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let url = match endpoint.parse() { Ok(value) => value, Err(error) => { eprintln!("Invalid update endpoint: {error}"); return; } };
-                    let builder = match handle.updater_builder().endpoints(vec![url]) { Ok(value) => value.pubkey(pubkey), Err(error) => { eprintln!("Could not configure updates: {error}"); return; } };
-                    let updater = match builder.build() { Ok(value) => value, Err(error) => { eprintln!("Could not initialize updates: {error}"); return; } };
+                    let url = match endpoint.parse() {
+                        Ok(value) => value,
+                        Err(error) => {
+                            eprintln!("Invalid update endpoint: {error}");
+                            return;
+                        }
+                    };
+                    let builder = match handle.updater_builder().endpoints(vec![url]) {
+                        Ok(value) => value.pubkey(pubkey),
+                        Err(error) => {
+                            eprintln!("Could not configure updates: {error}");
+                            return;
+                        }
+                    };
+                    let updater = match builder.build() {
+                        Ok(value) => value,
+                        Err(error) => {
+                            eprintln!("Could not initialize updates: {error}");
+                            return;
+                        }
+                    };
                     match updater.check().await {
-                        Ok(Some(update)) => if let Err(error) = update.download_and_install(|_, _| {}, || {}).await { eprintln!("Could not install update: {error}"); } else { stop_runtime(&handle); handle.restart(); },
-                        Ok(None) => {},
+                        Ok(Some(update)) => {
+                            if let Err(error) = update.download_and_install(|_, _| {}, || {}).await
+                            {
+                                eprintln!("Could not install update: {error}");
+                            } else {
+                                stop_runtime(&handle);
+                                handle.restart();
+                            }
+                        }
+                        Ok(None) => {}
                         Err(error) => eprintln!("Could not check for updates: {error}"),
                     }
                 });
             }
             Ok(())
         })
-        .on_window_event(|window, event| if let WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .build(tauri::generate_context!())
         .expect("failed to build Open Harness desktop");
-    app.run(|handle, event| if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) { stop_runtime(handle); });
+    app.run(|handle, event| {
+        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            stop_runtime(handle);
+        }
+    });
 }

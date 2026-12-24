@@ -19,14 +19,15 @@ async function files(root) {
 }
 const all = await files(directory);
 const specs = {
-  'linux-x86_64': file => file.endsWith('.AppImage.tar.gz'),
+  'linux-x86_64': file => file.endsWith('.AppImage') || file.endsWith('.AppImage.tar.gz'),
   'darwin-x86_64': file => file.endsWith('.app.tar.gz') && file.toLowerCase().includes('macos-x64'),
   'darwin-aarch64': file => file.endsWith('.app.tar.gz') && file.toLowerCase().includes('macos-arm64'),
   'windows-x86_64': file => file.endsWith('.nsis.zip'),
 };
 const platforms = {};
 for (const [platform, matches] of Object.entries(specs)) {
-  const artifact = all.find(matches);
+  const artifact = all.find(file => matches(file) && all.includes(`${file}.sig`)) || all.find(matches);
+  if (!artifact && platform === 'windows-x86_64') continue;
   if (!artifact) throw new Error(`Missing updater artifact for ${platform}.`);
   const signaturePath = `${artifact}.sig`;
   if (!all.includes(signaturePath)) throw new Error(`Missing signature for ${artifact}.`);

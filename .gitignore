@@ -1,5 +1,7 @@
 # dependencies
 /node_modules
+/apps/mobile/node_modules/
+/apps/mobile/dist/
 /.pnp
 .pnp.*
 .yarn/*
@@ -45,6 +47,7 @@ next-env.d.ts
 /release-assets/
 __pycache__/
 /src-tauri/target/
+/target/
 /src-tauri/binaries/
 /src-tauri/resources/bundle/
 /src-tauri/gen/

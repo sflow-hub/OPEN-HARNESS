@@ -1,22 +1,70 @@
 name: open-harness
 services:
+  state-init:
+    image: alpine:3.22
+    user: "0:0"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    security_opt: [no-new-privileges]
+    volumes:
+      - type: volume
+        source: harness-data
+        target: /data
+        volume: { nocopy: true }
+      - type: volume
+        source: harness-control
+        target: /run/open-harness-docker
+        volume: { nocopy: true }
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test -d /data && test ! -L /data
+        owner=$$(stat -c '%u:%g' /data)
+        if [ "$$owner" != 1000:1000 ]; then
+          for entry in /data/* /data/.[!.]* /data/..?*; do
+            if [ -e "$$entry" ] || [ -L "$$entry" ]; then
+              echo >&2 "Existing data must be owned by the Open Harness operator (UID and GID 1000). Check the restored volume."
+              exit 1
+            fi
+          done
+          chown 1000:1000 /data
+        fi
+        if [ "$$(stat -c '%a' /data)" != 700 ]; then chmod 700 /data; fi
+        # The coordinator's group needs to traverse the directory containing the engine socket.
+        test -d /run/open-harness-docker && test ! -L /run/open-harness-docker
+        if [ "$$(stat -c '%u:%g' /run/open-harness-docker)" != 0:1000 ]; then chown 0:1000 /run/open-harness-docker; fi
+        if [ "$$(stat -c '%a' /run/open-harness-docker)" != 710 ]; then chmod 710 /run/open-harness-docker; fi
+
   docker:
     image: docker:28-dind
     privileged: true
     environment:
       DOCKER_TLS_CERTDIR: ""
-    command: ["--host=tcp://0.0.0.0:2375", "--host=unix:///var/run/docker.sock"]
+      DOCKER_HOST: unix:///run/open-harness-docker/docker.sock
+    # Explicit dockerd arguments keep the upstream DinD/cgroup setup and select only the Unix socket.
+    command: ["dockerd", "--host=unix:///run/open-harness-docker/docker.sock", "--group=1000"]
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+    networks: [runtime]
     volumes:
       - harness-docker:/var/lib/docker
-      - harness-data:/data
+      - type: volume
+        source: harness-data
+        target: /data
+        volume: { nocopy: true }
+      - harness-control:/run/open-harness-docker
     healthcheck:
       test: ["CMD", "docker", "info"]
       interval: 3s
       timeout: 5s
       retries: 30
     restart: unless-stopped
+    stop_grace_period: 30s
 
   open-harness:
+    init: true
     build:
       context: .
       dockerfile: Dockerfile.coordinator
@@ -24,27 +72,39 @@ services:
       docker:
         condition: service_healthy
     environment:
-      DOCKER_HOST: tcp://docker:2375
+      DOCKER_HOST: unix:///run/open-harness-docker/docker.sock
       OPEN_HARNESS_STATE_DIR: /data
-      OPEN_HARNESS_PUBLIC_URL: ${OPEN_HARNESS_PUBLIC_URL:-http://localhost:3000/api/local}
-      OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD: ${OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD:-0}
+      OPEN_HARNESS_PORT: "4317"
+      OPEN_HARNESS_BIND: "0.0.0.0"
+      OPEN_HARNESS_PUBLIC_URL: ${OPEN_HARNESS_PUBLIC_URL:-http://127.0.0.1:4317}
     volumes:
-      - harness-data:/data
+      - type: volume
+        source: harness-data
+        target: /data
+        volume: { nocopy: true }
+      - harness-control:/run/open-harness-docker
     ports:
-      - "${OPEN_HARNESS_LISTEN_ADDRESS:-127.0.0.1}:3000:3000"
+      - "${OPEN_HARNESS_LISTEN_ADDRESS:-127.0.0.1}:4317:4317"
     cap_drop:
       - ALL
     security_opt:
-      - no-new-privileges:true
+      - no-new-privileges
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4317/api/health"]
       interval: 5s
       timeout: 5s
       retries: 20
-      start_period: 15s
-    stop_grace_period: 25s
+      start_period: 20s
+    stop_grace_period: 4m
     restart: unless-stopped
 
 volumes:
   harness-data:
   harness-docker:
+  harness-control:
+
+# Nested agent containers must not reach the dashboard bootstrap endpoint.
+# The coordinator talks to the engine only through the private socket volume.
+networks:
+  runtime:
+  default:

@@ -1,8 +1,98 @@
-# Open Harness powered by Hermes
+# Open Harness
+
+Open Harness is a local-first workspace for named agents. One Rust executable serves the operator dashboard and HTTP API, schedules jobs in SQLite, and supervises a headless worker. You can create agents, submit work, follow results, and administer the service entirely from the command line. Closing the dashboard or terminal leaves submitted work with the coordinator.
+
+Each agent selects **Hermes**, **Claude Code**, **Codex**, **OpenCode**, **Pi**, or **OpenHands**. Local and paired workers use the same adapters. A run receives piped input and output, its saved profile revision, an explicit tool policy, and an isolated container. Each agent keeps private files across runs. Profiles can also mount selected folders. The native service converts earlier desktop and direct-access profiles to headless container settings.
+
+## Run from source
+
+Use Linux or macOS with Rust 1.89 or later, a C toolchain, Make, Perl, and a running Docker-compatible engine. On Windows, use a Linux distribution under WSL2. Run the service as the account that owns its state directory.
+
+Double-click **Open Harness.command** in macOS Finder or **Open Harness.desktop** in a Linux file manager. On Linux, choose **Allow Launching** if prompted. The launcher builds the app on first use, starts the coordinator, and opens the dashboard in your default browser. Click it again to reopen the running dashboard. Closing the browser or launcher window leaves the coordinator running.
+
+For foreground operation, run these commands in a terminal.
+
+```sh
+cargo build --locked --release
+./target/release/open-harness serve
+```
+
+The optional dashboard is at `http://127.0.0.1:4317`. The default state directory is `.open-harness` in the working directory. The service and CLI both read the working directory’s `.env`. Set `OPEN_HARNESS_STATE_DIR` to select an existing workspace or `OPEN_HARNESS_PORT` to use a different port. Use `open-harness start` to detach the service and `open-harness stop` to shut it down. The native application uses the existing SQLite data and saved credentials. Back up an existing workspace with its previous coordinator stopped before switching builds.
+
+### Create and run a headless agent
+
+With `target/release` on your `PATH`, run these in another terminal. This example uses a local OpenAI-compatible model named `example-model`. Supply the URL and model ID for your installation. The model endpoint must be reachable from inside the worker container.
+
+```sh
+open-harness agent add Researcher --id researcher --harness opencode \
+  --provider local --model example-model --base-url http://host.docker.internal:8080/v1
+open-harness run --agent researcher --wait "Summarize the files in the shared workspace."
+```
+
+Use `opencode`, `pi`, or `openhands` with OpenAI, Anthropic, xAI, OpenRouter, or a Local or Custom OpenAI-compatible endpoint. Set an explicit model ID for the selected provider. For a hosted provider or an authenticated endpoint, save a key in **Credentials**, or pipe its value into `open-harness credential --agent AGENT --provider PROVIDER --reference REF`. Claude Code uses Anthropic and Codex uses OpenAI for their configured model connection.
+
+Install a harness ahead of time with `open-harness setup HARNESS`, or prepare all six with `open-harness setup --all`. The worker can also build the pinned image when you select the harness or run its first task. Update a paired worker before selecting OpenCode, Pi, or OpenHands for its agents. Rootless or remote workers need a model address reachable from their containers. To queue a job and return immediately, omit `--wait`. Retrieve saved events with `open-harness events RUN_ID`. See [worker setup and pairing](runtime/rust-runner/README.md).
+
+To keep a container available on a shared computer or VM, open the agent’s **Profile → Computer**, enable **Keep ready between jobs**, and save. You can also pass `--keep-ready` to `open-harness agent add`. The first successful managed job leaves a running container dedicated to that agent. Each later job starts a fresh harness session in it. Idle containers use VM resources and leave job slots available. Changes to the agent’s profile, turning the option off, or moving the agent retire the idle container when the worker checks in. Update paired workers before enabling this option.
+
+### Use a subscription on the assigned worker
+
+For a named Codex agent, select **ChatGPT plan** in its profile and enable worker launches. You can also configure it on the coordinator with the CLI.
+
+```sh
+open-harness agent add Researcher --id researcher --harness codex --model-auth chatgpt-plan --worker-launch
+# For an existing Codex agent:
+open-harness agent access --agent researcher --model-auth chatgpt-plan --worker-launch enable
+```
+
+To create the agent directly on a paired machine, add `--machine MACHINE_ID` to `agent add`. The Machines page lists paired workers. Open a terminal on the assigned machine, or SSH into it as the worker owner. Use the same state directory as the running worker. The standalone worker binary accepts the same commands under `open-harness-runner worker`.
+
+```sh
+open-harness worker login --agent researcher
+open-harness worker status --agent researcher
+open-harness worker run --agent researcher --wait "Summarize the files in this workspace."
+```
+
+Follow the printed browser link and, over SSH, the port-forwarding instructions. The selected agent’s CLI jobs, dashboard requests, schedules, and incoming handoffs all use the connected ChatGPT plan. A usage limit or expired sign-in appears as a run error. Use `worker logout --agent researcher` to disconnect. Moving an agent requires enabling worker launches and signing in on the destination. [Manage ChatGPT usage](https://chatgpt.com/settings/usage)
+
+For an interactive Claude Code session, create a Claude Code agent with `--worker-launch` or enable the setting on an existing one. Run `open-harness worker terminal --agent editor` on the assigned worker and sign in to Claude Code directly. After disconnecting SSH, repeat the command to reattach. The session occupies the agent’s run slot until Claude exits or the operator stops the run. Claude handles its own sign-out with `/logout`. Managed Claude jobs use the profile’s configured API credential.
+
+### Operate the workspace
+
+Use the dashboard or the authenticated API to manage profiles, model credentials, teams, boards and task attempts, routines, files, workers, and approvals. The service admits one job per agent, up to two top-level jobs and four jobs including delegated work. A pending approval holds the run's slot. Workers spool events and completion receipts to disk before delivery so a disconnect can be recovered without submitting another model turn.
+
+For headless API access, `open-harness api GET /v1/runs` prints JSON. For requests with a body, pipe JSON to `open-harness api POST /v1/runs --stdin`. `open-harness doctor` checks the local service and container engine. The dashboard and API bind to loopback by default. See [Compose and self-hosting](docs/SELF_HOSTING.md) for bridge authentication, backups, and secure remote access.
+
+## Source and verification
+
+| Directory | Responsibility |
+| --- | --- |
+| `runtime/native/src/` | Service lifecycle, host and token authentication, SQLite, queue, profiles, pairing and operator CLI |
+| `runtime/native/src/dashboard/` | Server-rendered operator views and forms |
+| `runtime/native/src/workspace/` | Teams, boards, tasks, handoffs and schedules |
+| `runtime/rust-runner/` | Headless harness execution, isolated mounts, control messages and delivery recovery |
+| `runtime/agent-tools/` | Managed Rust tools inside the Hermes worker |
+| `runtime/hermes/` | Pinned upstream Python gateway and tool-policy integration |
+| `src-tauri/` | Desktop launcher and tray |
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+Runtime evidence and test conditions are recorded in [the verification log](runtime/VERIFICATION.md). Open Harness is MIT licensed, independent software. See the [license](LICENSE) and [Hermes attribution](runtime/hermes/NOTICE.md).
+
+<details>
+<summary>Earlier TypeScript release documentation</summary>
+
+The following notes document the earlier published beta, its interface and its development commands.
+
+## Open Harness powered by Hermes
 
 > **Public beta:** `v0.4.0-beta.1` targets one trusted operator running Open Harness on Linux and using it from a browser on the same machine, from source or through Docker Compose. Desktop installers, macOS, and Windows are not part of this beta; see [ROADMAP.md](ROADMAP.md). Model-provider requests can incur charges, and Open Harness sends no product telemetry.
 
-Open Harness is an MIT-licensed, local named-agent workspace inspired by Grok Bot. Each named agent runs as a persistent Hermes worker behind a loopback-only Node.js control service. The browser is a client: closing it does not cancel active work.
+Open Harness is an MIT-licensed, local named-agent workspace inspired by Grok Bot. Each named agent runs its selected harness—Hermes by default, Claude Code, or Codex—behind a loopback-only Node.js control service. The browser is a client: closing it does not cancel active work.
 
 This is independent software and is not affiliated with xAI or Nous Research.
 
@@ -18,7 +108,7 @@ This is independent software and is not affiliated with xAI or Nous Research.
 - Persistent project boards with editable stages, agent-owned tasks, collaborators, filters, checklists, comments, and linked run history
 - Multi-team agent organization with scoped collaboration and optional unassigned agents
 
-The host home directory, Docker socket, and other agents' private directories are not mounted. Containers provide the filesystem boundary; Hermes execution guards still apply inside it.
+The host home directory, Docker socket, and other agents' private directories are not mounted. Containers provide the filesystem boundary; each harness adapter applies its supported tool controls inside it.
 
 ## Install
 
@@ -46,7 +136,7 @@ Download and unzip the source release, install Docker, then run this command fro
 docker compose up -d
 ```
 
-Open `http://localhost:3000`. Compose starts the dashboard, coordinator, a private Docker engine for agent containers, and persistent data volumes. No host Node or Python installation is required. By default the dashboard listens only on this computer. For remote access, keep it on loopback behind an authenticated HTTPS reverse proxy, set `OPEN_HARNESS_PUBLIC_URL=https://agents.example.com/api/local`, and explicitly set `OPEN_HARNESS_ALLOW_REMOTE_DASHBOARD=1` only after proxy authentication works.
+The earlier TypeScript bundle served its dashboard on port 3000. The Rust Compose stack in this checkout serves its dashboard and API on port 4317 and uses the operator token for access through the container bridge. See the [current Compose instructions](docs/SELF_HOSTING.md).
 
 The workspace shows agents, conversations, files, credentials, runtime status, routines, teams, and task boards. Turning off **Workspace settings → Advanced features** hides teams, task boards, remote computers, direct computer access, and MCP connections, for a simpler workspace. Routines stay visible either way, because the coordinator runs them whether or not the view is shown.
 
@@ -87,7 +177,29 @@ Configure xAI, OpenAI, OpenRouter, or another model in **Settings**. The desktop
 
 Switch an agent between credentials from the chip on its card or in its conversation header, or from **Agent settings → Model**. A switch is a profile edit: a task already running finishes on the credential it started with, and the change applies to that agent’s next task.
 
+### Slack
+
+In **Settings → Saved credentials**, add a credential with provider **Slack** and paste your Slack app’s bot token (`xoxb-…`). Give it a workspace-specific name, then use **Test Slack credential** to check authentication without sending a message. Tokens stay in the existing protected credential store. Replacing a token keeps its reference; running tasks keep their original credential until the next task.
+
+In **Agent settings → Tools & connections → Slack**, add a connection and select the saved credential. Enable only the tools the agent needs, then save. Listing channels, reading history, and sending messages each start off. Multiple connections can use different workspace tokens. A successful credential check confirms authentication from the coordinator; it does not verify the agent’s network access or each tool’s scopes.
+
+Create and install an app from [Slack’s app settings](https://api.slack.com/apps). Use bot scopes `channels:read` for public channel listings and `groups:read` for private listings; add `channels:history` / `groups:history` for reading history, and `chat:write` for posting. Reinstall the app after changing scopes and invite the bot to the channels it should access. See Slack’s [channel listing](https://docs.slack.dev/reference/methods/conversations.list/), [history](https://docs.slack.dev/reference/methods/conversations.history/), and [message posting](https://docs.slack.dev/reference/methods/chat.postMessage/) documentation. OAuth sign-in, inbound Slack events, and automatic refresh of expiring tokens are not included; replace expired tokens in Saved credentials.
+
+The bundled Slack connection receives only its selected token in the agent’s managed runtime. Terminal or code tools can use that token’s Slack permissions directly, so tool switches do not impose network isolation. Keep the Slack app’s scopes limited to the access you intend. The adapter is shipped with Open Harness and requires no runtime package download. Update existing paired runners before using Slack connections.
+
 ## Agent settings
+
+### Choose an agent harness
+
+Open **Agent settings → Model → Agent harness** to choose **Hermes**, **Claude Code**, or **Codex**. Save changes to download and prepare the selected harness on that agent’s assigned computer. Downloads run in the coordinator or paired runner, continue after the browser closes, and are reused by other agents on the same machine. Offline runners keep the installation queued until they reconnect. The panel shows installation status and offers a retry after failure. Update existing paired runners to use this feature.
+
+Each task keeps the harness and profile revision it started with. A saved swap applies to the next task; identity, instructions, private files, and existing tool choices are preserved. Harness-specific session history is separate. Moving an agent installs its selected harness on the destination before the move completes.
+
+Hermes remains the default for existing agents. Claude Code and Codex require Docker, an isolated workspace (optionally with selected folders), and an explicit Anthropic or OpenAI model with a saved API credential. The download installs the harness software; it does not download model weights or provide a provider subscription. Claude Code `2.1.322` and Codex CLI `0.167.1` are pinned in the managed images.
+
+The initial Claude Code and Codex adapters support task output, file work, cancellation, and supported tool choices. Desktop control, MCP connections (including Slack and coordination tools), Hermes memory/skills integration, interactive approvals, and steering are Hermes-only. Claude Code uses an explicit tool list and denies requests needing interactive permission. Codex requires Terminal, Read files, Write files, Edit files, and Search files together; saving fewer permissions is rejected instead of enabling them implicitly. Its CLI runs inside the existing container boundary. Saved credentials enter only the owning agent’s restricted managed environment file; host homes, the Docker socket, and other agents’ private files are never mounted.
+
+Adapter interfaces follow the official [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference), [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode), and [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
 
 Use the settings icon on any agent card, or **Agent settings** in a conversation header. The tabs cover identity, computer assignment, model selection, custom instructions, and expandable tool/connection switches. The panel fills the screen on phones and supports keyboard navigation.
 
@@ -234,3 +346,5 @@ with `docker rm -f $(docker ps -aq --filter name=open-harness-)`.
 ## License and attribution
 
 Open Harness is MIT licensed; see [LICENSE](LICENSE). Hermes Agent is also MIT licensed and remains an upstream dependency. Its pin and attribution are recorded in [`runtime/hermes/NOTICE.md`](runtime/hermes/NOTICE.md). Dependencies retain their own licenses.
+
+</details>

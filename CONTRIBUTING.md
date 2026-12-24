@@ -6,31 +6,37 @@ See the README's [Develop from source](README.md#develop-from-source) section. I
 
 ```bash
 npm ci
+cargo build -p open-harness
 npm run harness:doctor
 npm run harness:setup
 npm run dev
 ```
 
-Node.js 22.13+ is required (`node:sqlite` doesn't exist before it); `.nvmrc` pins the version if you use nvm. Docker is required for anything beyond the mock runtime.
+Rust 1.89+ is required for the native `open-harness` binary (dashboard, coordinator, and local worker). Node.js 22.13+ remains required for the earlier TypeScript unit/browser suites and for vinext-based Playwright runs. Docker is required for anything beyond the mock runtime. The supported native host is Unix (Linux/macOS); on Windows use WSL rather than a quiet Node fallback.
+
+`npm run dev` / `npm run start` / `npm run build` / `npm run harness*` invoke the Cargo binary. They do not start the legacy Node coordinator.
 
 ## Before opening a pull request
 
-Run the full verification suite from the README's [Verify](README.md#verify) section and make sure it's clean:
+Run the verification suite that matches what you changed:
 
 ```bash
 npm test
 npm run typecheck
 npm run lint
-npm run build
+cargo test -p open-harness -p open-harness-runner
+cargo build -p open-harness --release
 ```
 
-The deterministic suite sets `OPEN_HARNESS_MOCK=1` and makes no paid inference calls, so it's safe to run repeatedly while developing. If your change touches container lifecycle, runner pairing, or anything else the mock runtime doesn't exercise, also run the real-runtime checks described in [`runtime/VERIFICATION.md`](runtime/VERIFICATION.md) with Docker running and a real model provider configured, and say what you verified in your PR description.
+The deterministic Node suite sets `OPEN_HARNESS_MOCK=1` and makes no paid inference calls. It does **not** require building Tauri or staging desktop sidecars. If your change touches container lifecycle, runner pairing, or anything else the mock runtime doesn't exercise, also run the real-runtime checks described in [`runtime/VERIFICATION.md`](runtime/VERIFICATION.md) with Docker running and a real model provider configured, and say what you verified in your PR description.
 
-Playwright coverage (`npx playwright install chromium && npm run test:browser`) is expected for changes to `components/` or `app/`.
+Playwright coverage (`npx playwright install chromium && npm run test:browser`) still builds the earlier vinext UI (`build:ui`) against the Node mock control service. Native embedded-dashboard browser coverage is not the day-one gate.
 
 ## Security-relevant changes
 
 If your change touches authentication, the bootstrap token, container isolation, runner pairing, or credential storage, call that out explicitly in the PR description — these get reviewed more carefully than typical changes. Please don't open a public issue or PR for a suspected vulnerability; see [SECURITY.md](SECURITY.md) instead.
+
+Compose publishes loopback only by default. Bootstrap across a bridge requires the operator token from `docker compose exec open-harness open-harness token` (paste into the dashboard) or a network arrangement that genuinely preserves loopback. Do not trust forwarded headers.
 
 ## Style
 
@@ -40,4 +46,4 @@ If your change touches authentication, the bootstrap token, container isolation,
 
 ## Pull requests
 
-Describe what changed and why, not just what. Link an issue if one exists. CI (`.github/workflows/ci.yml`) runs the same checks as above across Ubuntu, macOS, and Windows, plus the Playwright suite; a PR won't be merged with it red.
+Describe what changed and why, not just what. Link an issue if one exists. CI (`.github/workflows/ci.yml`) runs the Node suite on Ubuntu/macOS/Windows, native Cargo + Tauri debug builds on Linux/macOS, and Playwright on Ubuntu; a PR won't be merged with it red.

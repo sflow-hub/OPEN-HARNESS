@@ -81,12 +81,18 @@ test('withEnvValue appends, fills an empty assignment, and never overrides a set
 test('the pinned Hermes build agrees across the constants, the Dockerfile and the release workflow', () => {
   const root = join(import.meta.dirname, '..');
   const dockerfile = readFileSync(join(root, 'runtime', 'hermes', 'Dockerfile'), 'utf8');
+  const nativeDockerfile = readFileSync(join(root, 'runtime', 'hermes', 'Dockerfile.headless'), 'utf8');
   // The Dockerfile cannot import the constants, so drift is caught here instead.
   assert.match(dockerfile, new RegExp(`^ARG HERMES_COMMIT=${HERMES_COMMIT}$`, 'm'));
+  assert.match(nativeDockerfile, new RegExp(`^ARG HERMES_COMMIT=${HERMES_COMMIT}$`, 'm'));
+  const nativeTag = HERMES_IMAGE_TAG + '-headless-1';
+  const worker = readFileSync(join(root, 'runtime', 'rust-runner', 'src', 'engine.rs'), 'utf8');
+  assert.ok(worker.includes(`"open-harness-hermes:${nativeTag}"`));
   const release = readFileSync(join(root, '.github', 'workflows', 'release.yml'), 'utf8');
+  assert.ok(release.includes('open-harness-hermes:' + nativeTag));
   for (const line of release.split('\n').filter(item => item.includes('open-harness-hermes:'))) {
     const tags = [...line.matchAll(/open-harness-hermes:([\w.-]+)/g)].map(match => match[1]);
-    for (const tag of tags) assert.ok([HERMES_IMAGE_TAG, 'release-candidate'].includes(tag) || tag.startsWith('${{'), `unexpected image tag ${tag} in release.yml`);
+    for (const tag of tags) assert.ok([nativeTag, 'release-candidate'].includes(tag), `unexpected image tag ${tag} in release.yml`);
   }
   assert.equal(HERMES_IMAGE_TAG, HERMES_RELEASE.replace(/^v/, ''));
 });

@@ -15,15 +15,13 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: open-harness-linux-x64
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: open-harness-macos-x64
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: open-harness-macos-arm64
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            artifact: open-harness-windows-x64
+          # Native host is Unix. Windows installers remain deferred; use WSL for the headless binary.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,28 +29,16 @@ jobs:
         with:
           node-version: 22.13.0
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.89.0
         with:
           targets: ${{ matrix.target }}
       - name: Install Linux desktop libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm
       - run: npm ci
-      - run: node desktop/fetch-node.mjs ${{ matrix.target }}
-      - name: Import Windows code-signing certificate
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - run: node desktop/prepare-runtime.mjs ${{ matrix.target }}
         env:
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: |
-          if (-not $env:WINDOWS_CERTIFICATE) { throw 'WINDOWS_CERTIFICATE is required for a signed Windows release.' }
-          $bytes = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
-          $path = Join-Path $env:RUNNER_TEMP 'open-harness-signing.pfx'
-          [IO.File]::WriteAllBytes($path, $bytes)
-          $secure = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
-          $certificate = Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $secure
-          "WINDOWS_CERTIFICATE_THUMBPRINT=$($certificate.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          OPEN_HARNESS_DESKTOP_RELEASE: '1'
       - run: node desktop/configure-release.mjs
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -62,8 +48,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ env.WINDOWS_CERTIFICATE_THUMBPRINT }}
-      - run: npm run desktop:build -- --target ${{ matrix.target }}
+      - run: npx tauri build --target ${{ matrix.target }} -- --locked
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -73,13 +58,36 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ env.WINDOWS_CERTIFICATE_THUMBPRINT }}
           OPEN_HARNESS_UPDATE_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
           OPEN_HARNESS_UPDATE_PUBKEY: ${{ secrets.OPEN_HARNESS_UPDATE_PUBKEY }}
+
       - name: Stage uniquely named release files
         run: node desktop/stage-release.mjs src-tauri/target/${{ matrix.target }}/release/bundle release-stage ${{ matrix.artifact }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: release-stage/*
+          if-no-files-found: error
+
+  manifest:
+    needs: desktop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: open-harness-*
+          path: release-stage
+          merge-multiple: true
+      - name: Assemble the update manifest for the native installers
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          node desktop/create-update-manifest.mjs release-stage "v$version" "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: open-harness-update-manifest
+          path: release-stage/latest.json
           if-no-files-found: error

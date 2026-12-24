@@ -1,8 +1,9 @@
 import type { Agent } from './types';
 import type { CredentialRecord } from './credentials';
+import { DEFAULT_HARNESS, type HarnessId, type HarnessInstallation } from './harness';
 
 export type ModelChoice = { provider: string; model: string; credentialRef: string; baseUrl: string };
-export type ConnectorConfig = { id: string; name: string; command: string; args: string[]; secretRef: string; enabled: boolean };
+export type ConnectorConfig = { id: string; name: string; command: string; args: string[]; secretRef: string; enabled: boolean; kind?: 'slack' };
 export type ComputerAccess = 'private' | 'folders' | 'direct';
 export type DesktopMode = 'none' | 'virtual' | 'existing';
 export type FolderGrant = { id: string; path: string; mode: 'read' | 'write' };
@@ -26,6 +27,7 @@ export type BoardPermissions = { assignOthers: boolean; dispatch: boolean; manag
 export const DEFAULT_BOARD: BoardPermissions = { assignOthers: false, dispatch: false, manageProjects: false };
 export type AgentProfile = {
   id: string; revision: number; name: string; role: string; description: string; tone: number;
+  harness: HarnessId;
   prompt: { enabled: boolean; text: string };
   model: ModelChoice & { inherit: boolean };
   allowedTools: string[];
@@ -36,7 +38,7 @@ export type AgentProfile = {
 export type ToolInfo = { id: string; name: string; group: string; description: string; available: boolean; reason?: string };
 export type ToolCatalog = { tools: ToolInfo[]; source: 'runtime' | 'cached' | 'unavailable' | 'mock'; error?: string };
 export type ModelCatalog = { models: Array<{ id: string; provider: string; label: string }>; error?: string };
-export type ProfileResponse = { profile: AgentProfile; effectiveModel: ModelChoice; activeRevision: number | null; pending: boolean; secretNames: string[]; credentials: CredentialRecord[]; machine?: MachineInfo; transfer?: { state: string; detail: string } | null };
+export type ProfileResponse = { profile: AgentProfile; effectiveModel: ModelChoice; activeRevision: number | null; pending: boolean; secretNames: string[]; credentials: CredentialRecord[]; machine?: MachineInfo; transfer?: { state: string; detail: string } | null; harnessInstallation?: HarnessInstallation };
 export const DEFAULT_MODEL: ModelChoice = { provider: 'xai', model: 'grok-4.6', credentialRef: 'XAI_API_KEY', baseUrl: '' };
 export const DEFAULT_COMPUTER: ComputerConfig = { machineId: 'local', access: 'private', folders: [], desktop: 'none', reserveMachine: false, resources: { cpu: 2, memoryMb: 4096, concurrency: 4 } };
 export const TOOL_GROUPS = [
@@ -109,9 +111,9 @@ export const DEFAULT_TOOLS = [
 ];
 
 export function draftProfile(agent: Agent): AgentProfile {
-  if (agent.profile) return { ...agent.profile, allowedTools: [...new Set([...normalizeToolIds(agent.profile.allowedTools || [], (agent.profile.connectors || []).map(connector => connector.name)), TASK_TOOL])], board: { ...DEFAULT_BOARD, ...(agent.profile.board || {}) }, computer: agent.profile.computer || { ...DEFAULT_COMPUTER, resources: { ...DEFAULT_COMPUTER.resources } } };
+  if (agent.profile) return { ...agent.profile, harness: agent.profile.harness ?? DEFAULT_HARNESS, allowedTools: [...new Set([...normalizeToolIds(agent.profile.allowedTools || [], (agent.profile.connectors || []).map(connector => connector.name)), TASK_TOOL])], board: { ...DEFAULT_BOARD, ...(agent.profile.board || {}) }, computer: agent.profile.computer || { ...DEFAULT_COMPUTER, resources: { ...DEFAULT_COMPUTER.resources } } };
   return { id: agent.id, revision: 0, name: agent.name, role: agent.role, description: agent.description, tone: agent.tone,
-    prompt: { enabled: true, text: agent.instructions }, model: { ...DEFAULT_MODEL, inherit: true }, allowedTools: [...DEFAULT_TOOLS], board: { ...DEFAULT_BOARD }, connectors: [], computer: { ...DEFAULT_COMPUTER, resources: { ...DEFAULT_COMPUTER.resources } } };
+    harness: DEFAULT_HARNESS, prompt: { enabled: true, text: agent.instructions }, model: { ...DEFAULT_MODEL, inherit: true }, allowedTools: [...DEFAULT_TOOLS], board: { ...DEFAULT_BOARD }, connectors: [], computer: { ...DEFAULT_COMPUTER, resources: { ...DEFAULT_COMPUTER.resources } } };
 }
 export function profileAgent(profile: AgentProfile, memory: string[] = []): Agent {
   return { id: profile.id, name: profile.name, role: profile.role, description: profile.description, tone: profile.tone, instructions: profile.prompt.text, memory, profile };

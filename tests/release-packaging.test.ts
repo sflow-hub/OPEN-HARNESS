@@ -1,10 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { APP_VERSION } from '../lib/version';
+
+test('self-hosted sources include the embedded headless harness adapters', t => {
+  const root = join(import.meta.dirname, '..');
+  const out = mkdtempSync(join(tmpdir(), 'open-harness-source-package-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const pack = spawnSync(process.execPath, ['scripts/package-self-hosted.mjs', out], { cwd: root, encoding: 'utf8' });
+  assert.equal(pack.status, 0, pack.stderr);
+  const archive = join(out, pack.stdout.trim());
+  assert.ok(!gunzipSync(readFileSync(archive)).includes('xattr.com.apple.provenance='));
+  for (const adapter of ['pi-entrypoint.sh', 'openhands.py']) {
+    const source = 'runtime/rust-runner/adapters/' + adapter;
+    const content = spawnSync('tar', ['-xzOf', archive, 'open-harness-' + APP_VERSION + '/' + source], { encoding: 'utf8' });
+    assert.equal(content.status, 0, content.stderr);
+    assert.equal(content.stdout, readFileSync(join(root, source), 'utf8'));
+  }
+});
 
 test('creates a signed cross-platform desktop update manifest', () => {
   const directory = mkdtempSync(join(tmpdir(), 'open-harness-release-'));

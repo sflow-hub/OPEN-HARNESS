@@ -86,7 +86,11 @@ export function prepareProfile(root: string, profile: AgentProfile, effective: M
   for (const c of profile.connectors.filter(c => c.enabled)) {
     const connectorEnv = c.secretRef && secretValues[c.secretRef] ? { [c.secretRef]: secretValues[c.secretRef] } : {};
     Object.assign(env, connectorEnv);
-    mcp[c.name] = { command: c.command, args: c.args, env: c.secretRef ? { [c.secretRef]: '${' + c.secretRef + '}' } : {} };
+    if (c.kind === 'slack') {
+      const slack = join(managed, 'slack.mjs');
+      copyFileSync(join(import.meta.dirname, 'hermes', 'slack.mjs'), slack); chmodSync(slack, 0o600);
+      mcp[c.name] = { command: 'node', args: [profile.computer.access === 'direct' ? slack : '/run/open-harness/slack.mjs'], env: { SLACK_BOT_TOKEN: '${' + c.secretRef + '}' } };
+    } else mcp[c.name] = { command: c.command, args: c.args, env: c.secretRef ? { [c.secretRef]: '${' + c.secretRef + '}' } : {} };
   }
   const config = { model: { default: effective.model, provider: hermesProvider, ...(effective.baseUrl ? { base_url: effective.baseUrl } : {}) }, terminal: { backend: 'local', cwd: options.cwd || '/workspace/shared', home_mode: 'profile' }, approvals: { mode: 'smart', unattended_mode: 'deny', cron_mode: 'deny' }, computer_use: { permission_mode: 'standard', no_overlay: profile.computer.desktop === 'virtual' }, cron: { enabled: false }, delegation: { inherit_mcp_toolsets: false }, tools: { tool_search: { enabled: 'off' } }, plugins: { enabled: ['open_harness_policy'] }, ...(providers ? { providers } : {}), mcp_servers: mcp };
   // Hermes's Tool Search defers every MCP tool out of the model-facing array and offers
@@ -104,7 +108,7 @@ export function prepareProfile(root: string, profile: AgentProfile, effective: M
   atomic(join(home, '.env'), Object.entries(env).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join('\n') + '\n');
   atomic(join(managed, 'policy.json'), JSON.stringify({ runId, revision: profile.revision, allowedTools: profile.allowedTools }));
 }
-export async function discoverModels(gateway: HermesGateway) {
+export async function discoverModels(gateway: Pick<HermesGateway, 'request'>) {
   if (process.env.OPEN_HARNESS_MOCK === '1') return { models: [{ id: 'mock-atlas', provider: 'mock', label: 'Mock Atlas' }, { id: 'mock-scout', provider: 'mock', label: 'Mock Scout' }] };
   const result = await gateway.request('model.options', { refresh: true }, 30000);
   return normalizeModels(result);
