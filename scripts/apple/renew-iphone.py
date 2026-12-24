@@ -79,7 +79,7 @@ def paired_phone(udid):
     return device
 
 
-def check_phone(plan):
+def check_phone(plan, *, before_install=False):
     device = paired_phone(plan["udid"])
     apps = ctl("device", "info", "apps", "--device", plan["udid"], "--bundle-id", plan["bundle"])["apps"]
     if device.get("deviceProperties", {}).get("developerModeStatus") in (None, "unknown"):
@@ -89,9 +89,12 @@ def check_phone(plan):
         raise Retry(DEVICE_HELP)
     if developer != "enabled":
         raise Retry("Check that this iPhone is trusted in Xcode and still has Developer Mode enabled.")
-    if len(apps) != 1 or not apps[0].get("builtByDeveloper") or (
-            apps[0].get("bundleIdentifier"), apps[0].get("version"), apps[0].get("bundleVersion")
-    ) != (plan["bundle"], plan["version"], plan["build"]):
+    builds = {plan["build"]}
+    if before_install and plan.get("restoreFrom"):
+        builds.add(plan["restoreFrom"])
+    if (len(apps) != 1 or not apps[0].get("builtByDeveloper")
+            or apps[0].get("bundleIdentifier") != plan["bundle"] or apps[0].get("version") != plan["version"]
+            or apps[0].get("bundleVersion") not in builds):
         raise Retry(BUILD_HELP)
     return device["connectionProperties"].get("transportType", "paired")
 
@@ -198,8 +201,19 @@ def fresh_profile(plan):
         raise
 
 
+def queue_restore(plan, test_app):
+    # Only the original snapshot is built. The signed test copy identifies
+    # the exact intervening build that this one installation may replace.
+    test = inspect_app(test_app, plan["udid"])
+    if (any(test[k] != plan[k] for k in ("bundle", "team", "version", "entitlements"))
+            or not test["build"] or test["build"] == plan["build"]):
+        raise Retry(BUILD_HELP)
+    plan.update(restoreFrom=test["build"], next=0, message="Waiting to restore the saved build.")
+    save(plan)
+
+
 def renew(plan, prefer_idle):
-    check_phone(plan)
+    check_phone(plan, before_install=True)
     if prefer_idle:
         check_idle(plan)
     with tempfile.TemporaryDirectory(dir=BASE) as temp:
@@ -208,12 +222,13 @@ def renew(plan, prefer_idle):
             if new["expires"] <= max(plan["expires"], time.time() + 24 * HOUR):
                 raise Retry("Xcode returned an old profile. The Mac will try signing again.")
         # A manual update or a disconnect may have intervened during signing.
-        check_phone(plan)
+        check_phone(plan, before_install=True)
         if prefer_idle:
             check_idle(plan)
         ctl("device", "install", "app", "--device", plan["udid"], app, timeout=120)
         check_phone(new)
         plan.update(new)
+        plan.pop("restoreFrom", None)
 
 
 def is_loaded():
@@ -314,6 +329,8 @@ def status(plan):
     active = is_loaded()
     print("Automatic renewal is " + ("on" if active else "off") + ".")
     print("Open Harness", plan["version"], "build", plan["build"])
+    if plan.get("restoreFrom"):
+        print("One-time restore queued from test build", plan["restoreFrom"])
     print("Profile expires", local(plan["expires"]))
     if plan.get("checked"):
         print("Last check", local(plan["checked"]))
@@ -328,7 +345,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["enable", "status", "check", "renew", "disable", "resume", "tick"], nargs="?", default="status")
     parser.add_argument("--renew-now", action="store_true", help="Request an early renewal at setup")
+    parser.add_argument("--restore-from", type=Path, metavar="TEST.app",
+                        help="With renew, allow one replacement of this signed test build by the saved build")
     args = parser.parse_args()
+    if args.restore_from and args.action != "renew":
+        parser.error("--restore-from requires renew")
     os.umask(0o077)
     os.environ["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
     BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -344,6 +365,10 @@ def main():
         if not PLAN.exists():
             raise Retry("Run enable after installing Open Harness by USB.")
         plan = json.loads(PLAN.read_bytes())
+        if args.restore_from:
+            queue_restore(plan, args.restore_from)
+            # The scheduled copy must understand the one-time restore on retry.
+            atomic(WORKER, Path(__file__).read_bytes())
         if args.action == "disable":
             unload()
             JOB.unlink(missing_ok=True)

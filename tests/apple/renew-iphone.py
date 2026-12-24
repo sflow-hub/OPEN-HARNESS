@@ -90,6 +90,48 @@ class RenewalTests(unittest.TestCase):
         self.assertEqual(self.original.read_bytes(),b"old")
         self.notify.assert_not_called()
 
+    def test_restore_checks_signed_test_copy_before_changing_plan(self):
+        test = {**self.plan, "build":"1302"}
+        for key in ("bundle", "team", "version", "entitlements", "build"):
+            bad = {**test, key:"other" if key!="build" else self.plan["build"]}
+            with patch.dict(WORKER["queue_restore"].__globals__, inspect_app=Mock(return_value=bad)):
+                with self.assertRaises(Retry):
+                    WORKER["queue_restore"](self.plan, "test.app")
+        self.assertNotIn("restoreFrom", self.plan)
+        self.assertFalse(self.plan_path.exists())
+        self.ctl.assert_not_called()
+
+    def test_one_time_restore_waits_for_phone_and_requires_regular_build_on_readback(self):
+        test = {**self.plan, "build":"1302"}
+        inspect = Mock(return_value=test)
+        with patch.dict(WORKER["queue_restore"].__globals__, inspect_app=inspect):
+            WORKER["queue_restore"](self.plan, "test.app")
+        inspect.assert_called_once_with("test.app", "original")
+        self.ctl.side_effect=Retry(WORKER["DEVICE_HELP"])
+        WORKER["tick"](self.plan)
+        self.assertEqual(json.loads(self.plan_path.read_bytes())["restoreFrom"],"1302")
+        testing=[self.phone,{"apps":[{**self.app,"bundleVersion":"1302"}]}]
+        regular=[self.phone,{"apps":[self.app]}]
+        other=[self.phone,{"apps":[{**self.app,"bundleVersion":"1303"}]}]
+        fresh={**self.plan,"expires":NOW+7*24*HOUR}
+        fresh.pop("restoreFrom")
+        with patch.dict(WORKER["renew"].__globals__, build=Mock(return_value=("regular.app",fresh))):
+            self.ctl.side_effect=testing+other
+            with self.assertRaises(Retry):
+                WORKER["renew"](self.plan,False)
+            self.assertFalse(any("install" in c.args for c in self.ctl.call_args_list))
+            self.ctl.side_effect=testing+testing+[{}]+testing
+            WORKER["tick"](self.plan,force=True)
+            self.assertNotIn("renewed",self.plan)
+            self.assertIn("restoreFrom",self.plan)
+            self.ctl.side_effect=testing+testing+[{}]+regular
+            WORKER["tick"](self.plan,force=True)
+        self.assertNotIn("restoreFrom",json.loads(self.plan_path.read_bytes()))
+        self.assertEqual(self.plan["renewed"],NOW)
+        self.ctl.side_effect=testing
+        with self.assertRaises(Retry):
+            WORKER["check_phone"](self.plan,before_install=True)
+
     def test_other_profile_never_moved(self):
         self.original.write_bytes(b"different")
         with WORKER["fresh_profile"](self.plan):

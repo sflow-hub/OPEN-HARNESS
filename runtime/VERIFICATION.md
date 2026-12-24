@@ -5737,3 +5737,9 @@ The 263 native client checks included migration, cold start while locked, repeat
 On a paired iPhone 13, a temporary signed build based on build 19 checked access to its own device-only Keychain record. Mirroring quit and no live developer monitor ran during the check. The phone recorded elapsed time, app and data protection states, and operation results locally. All 17 scheduled reads and the final read succeeded before the background task expired at 26 seconds. Protected data remained available. The test withheld the delayed edits and created no recovery file. This run leaves recovery under a real Keychain lock unverified.
 
 For the physical lock check, keep Mirroring disconnected, open the test draft on the phone and lock it with the side button. Verify that protected data becomes unavailable and that reading the same Keychain item returns `errSecInteractionNotAllowed` before attempting the delayed edits. Check the actual write results, terminate the app while locked, then verify the last edit after unlocking. Confirm that recovery removes the file and sends no message to the Mac.
+
+## Restoring the regular iPhone build after testing — December 24, 2026
+
+The temporary build and the saved regular build shared a profile that expired while the iPhone was unreachable. Xcode signed the saved regular build on the Mac with a fresh profile for the original device. The signed app passed the team, bundle, version and entitlement checks. The Mac queued a one-time restore. Phone installation and recovery under a real Keychain lock still require a device check.
+
+The 13 renewal tests included a disconnected phone, refusal of a mismatched signed copy, a build change during signing, failed readback and removal of the one-time exception after successful readback. The eight installer tests and 263 native client checks passed locally.

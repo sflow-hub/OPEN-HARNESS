@@ -30,6 +30,8 @@ After installing and testing your build, keep just that iPhone connected by USB.
 
 The local files are under `~/Library/Application Support/dev.openharness.desktop/iphone-renewal`. The job is `~/Library/LaunchAgents/dev.openharness.iphone-renewal.plist`.
 
+If a temporary test build is still installed, run `/usr/bin/python3 scripts/apple/renew-iphone.py renew --restore-from /path/to/test/OpenHarness.app` with the signed test copy. The helper checks the team, app, device, version and permissions. It allows that test build to be replaced once by the saved regular build. If the phone is away, an enabled renewal job retries automatically. The exception clears when the Mac verifies the regular build on the phone.
+
 ## More information
 
 - [Set up your Mac and iPhone](../docs/MAC_IPHONE_SETUP.md)
