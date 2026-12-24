@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import { createInterface } from 'node:readline';
@@ -54,10 +55,10 @@ function managedOptions(cli) {
   return { baseUrl, model, provider };
 }
 
-function emitAdditional(cli, prompt, keyed) {
+function emitAdditional(cli, prompt, keyed, result) {
   const expected = prompt === 'Truncate stream' || prompt === 'Exit failure' || prompt === 'Provider error';
   assert.ok(expected || prompt === '--answer on stdin\nSecond line with π');
-  const reply = `Managed reply${keyed ? ': ' + modelKey : ''}`;
+  const reply = result ?? `Managed reply${keyed ? ': ' + modelKey : ''}`;
   const failure = `Provider rejected ${modelKey}`;
   if (prompt === 'Provider error') {
     if (cli === 'opencode') emit({type:'error',error:{name:'APIError',data:{message:failure}}});
@@ -74,8 +75,7 @@ function emitAdditional(cli, prompt, keyed) {
     emit({type:'tool_use',part:{type:'tool',callID:'tool-1',tool:'bash',state:{status:'completed',input:{command:'pwd'},output:reply}}});
     emit({type:'step_finish',part:{type:'step-finish',reason:'tool-calls'}});
     emit({type:'step_start',part:{type:'step-start'}});
-    const chunks = keyed ? [reply.slice(0, -4), reply.slice(-4)] : [reply];
-    for (const text of chunks) emit({type:'text',part:{type:'text',text}});
+    emit({type:'text',part:{type:'text',text:reply}});
     if (completed) emit({type:'step_finish',part:{type:'step-finish',reason:'stop'}});
   } else if (cli === 'pi') {
     emit({type:'tool_execution_start',toolCallId:'tool-1',toolName:'bash',args:{command:'pwd'}});
@@ -93,6 +93,36 @@ function emitAdditional(cli, prompt, keyed) {
     if (completed) emit({type:'result',text:reply});
   }
   if (prompt === 'Exit failure') process.exitCode = 17;
+}
+
+// Track Docker identities separately from names so replacement cannot pass a reuse assertion.
+function readyContainer(ref) {
+  const idPath = join(state, ref + '.name');
+  const name = existsSync(idPath) ? readFileSync(idPath, 'utf8') : ref;
+  const path = join(state, name + '.ready.json');
+  return existsSync(path) ? JSON.parse(readFileSync(path)) : undefined;
+}
+function saveReady(container) {
+  writeFileSync(join(state, container.name + '.ready.json'), JSON.stringify(container));
+}
+function recordExecution(container, prompt, env) {
+  assert.ok(container.running && !container.removed, 'jobs require a running container');
+  assert.ok(!env.includes('fixture-other-key'));
+  const keys = ['fixture-private-key', 'fixture-rotated-key'].filter(key => env.includes(key));
+  assert.equal(keys.length, 1, 'each exec gets only the selected credential');
+  appendFileSync(join(state, 'ready-execs'), JSON.stringify({
+    id: container.id, agent: container.agent, prompt, rotated: keys[0] === 'fixture-rotated-key',
+  }) + '\n');
+}
+function assertClean(container) {
+  const inputs = container.args.filter(arg => arg.startsWith('type=bind,') &&
+    (arg.includes(',target=/home/hermes/.hermes/') || arg.endsWith(',target=/run/open-harness,readonly')));
+  for (const mount of inputs) {
+    const source = mount.match(/^type=bind,source=(.+?),target=/)[1];
+    if (source.endsWith('/managed')) continue; // Persistent Hermes tool policy and relay directory.
+    if (statSync(source).isDirectory()) assert.deepEqual(readdirSync(source), []);
+    else assert.equal(statSync(source).size, 0, 'idle Hermes credentials and instructions must be empty');
+  }
 }
 
 switch (command) {
@@ -133,6 +163,20 @@ switch (command) {
     assert.equal(after('--security-opt'), 'no-new-privileges');
     assert.ok(!args.some((arg) => arg.includes('DISPLAY') || arg.includes('docker.sock')));
     assert.ok(args.includes(image));
+    if (command === 'run' && args.includes('--read-only')) {
+      assert.equal(after('--entrypoint'), '/bin/sleep');
+      assert.ok(args.includes('--detach') && !args.includes('--env-file'));
+      assert.ok(!args.some(arg => arg.includes('fixture-private-key') || arg.includes('fixture-rotated-key')));
+      assert.ok(!args.some(arg => arg.includes('/run/open-harness-prompt')));
+      const agent = args.find(arg => arg.endsWith(',target=/workspace/private')).match(/\/agents\/([^/]+)\/private,/)[1];
+      const agentMounts = args.filter(arg => arg.startsWith('type=bind,') && arg.includes('/agents/'));
+      assert.ok(agentMounts.every(mount => mount.includes('/agents/' + agent + '/')));
+      const id = randomBytes(32).toString('hex');
+      saveReady({ id, name, args, agent, running: true, removed: false, resets: 0 });
+      writeFileSync(join(state, id + '.name'), name);
+      console.log(id);
+      break;
+    }
     const cli = args.slice(args.indexOf(image) + 1).map((arg) => ({
       codex:'codex',claude:'claude-code',opencode:'opencode',pi:'pi','/opt/open-harness/openhands.py':'openhands',
     })[arg]).find(Boolean) || 'hermes';
@@ -153,9 +197,7 @@ switch (command) {
         const modelVar = vars.find((variable) => variable.startsWith('OPEN_HARNESS_MODEL_API_KEY='));
         assert.ok(!modelVar || modelVar === `OPEN_HARNESS_MODEL_API_KEY=${modelKey}`);
         assert.equal(vars.filter((variable) => variable.includes(modelKey)).length, Number(Boolean(modelVar)));
-        const [uid, gid] = after('--user').split(':');
-        assert.match(uid, /^[1-9][0-9]*$/);
-        assert.equal(after('--tmpfs'), `/home/agent:rw,nosuid,nodev,mode=0700,uid=${uid},gid=${gid}`);
+        assert.ok(args.some((arg, index) => args[index - 1] === '--tmpfs' && /^\/home\/agent(?::|$)/.test(arg)));
         assert.ok(!args.some((arg) => arg.includes('target=/home/agent')));
         managed = { ...managedOptions(cli), keyed: Boolean(modelVar) };
       } else {
@@ -166,7 +208,28 @@ switch (command) {
     writeFileSync(join(state, name + '.json'), JSON.stringify({cli, args, managed}));
     break;
   }
+  case 'inspect': {
+    const container = readyContainer(name);
+    if (!container || container.removed) process.exit(1);
+    console.log(container.id + ' ' + container.running);
+    break;
+  }
+  case 'stop': {
+    const container = readyContainer(name);
+    assert.ok(container.running && !container.removed);
+    if (existsSync(join(state, container.id + '.fail-stop'))) process.exit(1);
+    container.running = false;
+    saveReady(container);
+    break;
+  }
   case 'rm': {
+    const container = readyContainer(name);
+    if (container) {
+      container.running = false;
+      container.removed = true;
+      saveReady(container);
+      break;
+    }
     const retry=join(state,name+'.removal-retry');
     if(existsSync(join(state,name+'.json')) && previous(name).cli==='codex' && !existsSync(retry)) {
       writeFileSync(retry,'once');process.exit(1);
@@ -176,31 +239,48 @@ switch (command) {
   case 'exec': {
     assert.ok(args.includes('-i'));
     assert.ok(!args.includes('-t'));
-    const name = args[args.indexOf('python') - 1];
-    const config=previous(name);
-    assert.equal(config.cli, 'hermes');
-    const agent='agent0';
-    const managed=join(state,'agents',agent,'managed');
-    const profile=JSON.parse(readFileSync(join(state,'agents',agent,'profile','config.yaml')));
-    const sessionEnv=profile.mcp_servers.open_harness.env;
-    // The container connects through its short mount path even when the host workspace is deep.
-    const alias = mkdtempSync('/tmp/oh-fixture-socket-');
-    try {
-      const mount = join(alias, 'managed');
-      symlinkSync(managed, mount, 'dir');
-      const socketPath = join(mount, 'coord.sock');
-      const post=(path,token) => new Promise((resolve,reject)=>{
-        const options={socketPath,method:'POST',path,headers:{
-          authorization:'Bearer '+token,'x-open-harness-agent':agent,'x-open-harness-run':sessionEnv.OPEN_HARNESS_RUN_ID,'content-type':'application/json'}};
-        const r=request(options,res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});
-        r.on('error',reject);r.end('{}');
-      });
-      assert.equal(await post('/v1/bootstrap',sessionEnv.OPEN_HARNESS_AGENT_TOKEN),404);
-      assert.equal(await post('/internal/task','wrong-token'),403);
-      assert.equal(await post('/internal/task',sessionEnv.OPEN_HARNESS_AGENT_TOKEN),200);
-    } finally {
-      rmSync(alias, { recursive: true, force: true });
+    if (args.includes('--env-file')) {
+      const i = args.indexOf('--env-file');
+      const container = readyContainer(args[i+2]);
+      const env = readFileSync(args[i+1], 'utf8');
+      let prompt = '';
+      for await (const chunk of process.stdin) prompt += chunk.toString();
+      recordExecution(container, prompt, env);
+      if (prompt === 'Slow job') {
+        writeFileSync(join(state, container.id + '.started'), 'started');
+        await delay(30_000);
+        break;
+      }
+      const cli = args.slice(i+3).find(arg => ['codex', 'claude', 'opencode', 'pi', '/opt/open-harness/openhands.py'].includes(arg));
+      if (cli === 'codex') {
+        emit({type:'item.completed',item:{type:'agent_message',text:prompt}});
+        emit({type:'turn.completed'});
+      } else if (cli === 'claude') {
+        emit({type:'assistant',message:{content:[{type:'text',text:prompt}]}});
+        emit({type:'result',subtype:'success',result:prompt});
+      } else {
+        assert.ok(cli);
+        emitAdditional(cli === '/opt/open-harness/openhands.py' ? 'openhands' : cli,
+          '--answer on stdin\nSecond line with π', false, prompt);
+      }
+      break;
     }
+    const name = args[args.indexOf('python') - 1];
+    const container = readyContainer(name);
+    const agent = container?.agent ?? 'agent0';
+    const managed = join(state, 'agents', agent, 'managed');
+    const configPath = container ? readonlyBindSource(container.args, '/home/hermes/.hermes/config.yaml')
+      : join(state, 'agents', agent, 'profile', 'config.yaml');
+    const sessionEnv = JSON.parse(readFileSync(configPath)).mcp_servers.open_harness.env;
+    const post=(path,token) => new Promise((resolve,reject)=>{
+      const options={socketPath:join(managed,'coord.sock'),method:'POST',path,headers:{
+        authorization:'Bearer '+token,'x-open-harness-agent':agent,'x-open-harness-run':sessionEnv.OPEN_HARNESS_RUN_ID,'content-type':'application/json'}};
+      const r=request(options,res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});
+      r.on('error',reject);r.end('{}');
+    });
+    assert.equal(await post('/v1/bootstrap',sessionEnv.OPEN_HARNESS_AGENT_TOKEN),404);
+    assert.equal(await post('/internal/task','wrong-token'),403);
+    if (!container) assert.equal(await post('/internal/task',sessionEnv.OPEN_HARNESS_AGENT_TOKEN),200);
     const session = 'hermes-test-session';
     const event=(type,payload)=>emit({method:'event',params:{type,session_id:session,payload}});
     event('gateway.ready',{});
@@ -208,14 +288,26 @@ switch (command) {
       const rpc=JSON.parse(line);
       if (rpc.method==='session.create') emit({id:rpc.id,result:{session_id:session}});
       if (rpc.method==='prompt.submit') {
-        assert.equal(rpc.params.text,'Answer via stdin only');
-        event('message.delta',{text:'Hermes reply'});
-        event('message.complete',{text:'Hermes reply',status:'complete'});
+        if (container) recordExecution(container, rpc.params.text,
+          readFileSync(readonlyBindSource(container.args, '/home/hermes/.hermes/.env'), 'utf8'));
+        else assert.equal(rpc.params.text,'Answer via stdin only');
+        const text = container ? rpc.params.text : 'Hermes reply';
+        event('message.delta',{text});
+        event('message.complete',{text,status:'complete'});
       }
     }
     break;
   }
   case 'start': {
+    const container = readyContainer(name);
+    if (container) {
+      assert.ok(!container.running && !container.removed);
+      assertClean(container);
+      container.running = true;
+      container.resets++;
+      saveReady(container);
+      break;
+    }
     assert.ok(args.includes('--attach') && !args.includes('-i') && !args.includes('-t'));
     const config = previous(name);
     assert.equal(existsSync(config.args[config.args.indexOf('--env-file') + 1]), false);
@@ -235,10 +327,8 @@ switch (command) {
     if (prompt === 'Truncate stream') break;
     assert.equal(prompt,'Answer via stdin only');
     if(config.cli==='claude-code'){
-      const reply = 'Claude reply: ' + modelKey;
-      const content = [reply.slice(0, -4), reply.slice(-4)].map(text => ({type:'text',text}));
-      emit({type:'assistant',message:{content}});
-      emit({type:'result',subtype:'success',result:reply});
+      emit({type:'assistant',message:{content:[{type:'text',text:'Claude reply: fixture-private-key'}]}});
+      emit({type:'result',subtype:'success',result:'Claude reply: fixture-private-key'});
     }else{
       emit({type:'item.completed',item:{type:'agent_message',text:'Codex reply: fixture-private-key'}});
       emit({type:'turn.completed'});

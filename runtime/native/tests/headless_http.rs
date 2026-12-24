@@ -599,6 +599,82 @@ async fn claim_run(s: &Service, c: &Client, worker: &WorkerCredential, id: &str)
 }
 
 #[tokio::test]
+async fn keep_ready_heartbeat_scopes_idle_containers_to_assigned_profiles() -> Result<()> {
+    let mut s = Service::launch().await?;
+    let c = client()?;
+    let worker = pair_fixture(&s, &c, "Shared worker").await?;
+    let other = pair_fixture(&s, &c, "Other worker").await?;
+    let heartbeat = |w: &WorkerCredential, caps: Value| {
+        checked(
+            w.request(&s, &c, Method::POST, "/v1/runner/heartbeat")
+                .json(&json!({"capabilities":caps})),
+        )
+    };
+    let caps = json!({"container":true,"keepReady":true});
+    let older = heartbeat(&worker, json!({"container":true})).await?;
+    assert_eq!(older["capabilities"]["keepReady"], false);
+    assert!(older.get("keepReadyAgents").is_none());
+
+    for name in ["alpha", "beta"] {
+        let agent = s
+            .cli(&[
+                "agent",
+                "add",
+                name,
+                "--id",
+                name,
+                "--machine",
+                &worker.machine,
+                "--keep-ready",
+            ])
+            .await?;
+        assert_eq!(agent["profile"]["computer"]["keepReady"], true);
+    }
+    let cold = s
+        .cli(&["agent", "add", "cold", "--machine", &worker.machine])
+        .await?;
+    assert_eq!(cold["profile"]["computer"]["keepReady"], false);
+    let blocked = submit(&s, &c, "alpha", "Run on the older worker").await?;
+    let failed = wait_state(&s, &c, &blocked, "failed").await?;
+    assert!(field(&failed, "error")?.contains("Keep ready between jobs"));
+    assert_eq!(
+        heartbeat(&other, caps.clone()).await?["keepReadyAgents"],
+        json!({})
+    );
+    assert_eq!(
+        heartbeat(&worker, caps.clone()).await?["keepReadyAgents"],
+        json!({"alpha":1,"beta":1})
+    );
+
+    let path = "/v1/agents/alpha/profile";
+    let mut alpha = checked(s.operator(&c, Method::GET, path)).await?["profile"].take();
+    alpha["role"] = json!("Editor");
+    checked(s.operator(&c, Method::PUT, path).json(&alpha)).await?;
+    assert_eq!(
+        heartbeat(&worker, caps.clone()).await?["keepReadyAgents"]["alpha"],
+        2
+    );
+    alpha["revision"] = json!(2);
+    alpha["computer"]["keepReady"] = json!(false);
+    checked(s.operator(&c, Method::PUT, path).json(&alpha)).await?;
+    assert_eq!(
+        heartbeat(&worker, caps.clone()).await?["keepReadyAgents"],
+        json!({"beta":1})
+    );
+    checked(
+        s.operator(&c, Method::POST, "/v1/agents/beta/transfer")
+            .json(&json!({"destinationMachineId":other.machine})),
+    )
+    .await?;
+    assert_eq!(
+        heartbeat(&worker, caps.clone()).await?["keepReadyAgents"],
+        json!({})
+    );
+    assert_eq!(heartbeat(&other, caps).await?["keepReadyAgents"], json!({}));
+    s.stop().await
+}
+
+#[tokio::test]
 async fn older_workers_can_install_a_new_harness_after_their_next_compatible_heartbeat()
 -> Result<()> {
     let mut s = Service::launch().await?;

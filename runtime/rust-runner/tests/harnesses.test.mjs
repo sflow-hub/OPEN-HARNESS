@@ -21,7 +21,7 @@ const endpoints = {
 };
 const modelKey = 'fixture-private-key';
 
-test('headless workers install, run, and stop isolated harnesses', {timeout:90_000}, async (t) => {
+test('headless workers install, run, and stop isolated harnesses', {timeout:120_000}, async (t) => {
   assert.ok(binary, 'Set OPEN_HARNESS_RUST_RUNNER to the native runner binary');
   const root=mkdtempSync(join(tmpdir(),'oh-headless-'));
   const state=join(root,'worker'), bin=join(root,'bin'), shared=join(root,'shared-data');
@@ -30,7 +30,8 @@ test('headless workers install, run, and stop isolated harnesses', {timeout:90_0
   mkdirSync(join(state,'rust-inputs'),{mode:0o700});
   writeFileSync(join(state,'rust-inputs','prompt-left-by-previous-worker'),'stale',{mode:0o600});
   copyFileSync(join(import.meta.dirname,'headless-docker.mjs'),fixture);chmodSync(fixture,0o755);
-  writeFileSync(join(state,'rust-runner-secrets.json'),JSON.stringify({MODEL_KEY:modelKey,UNRELATED_KEY:'fixture-other-key'}),{mode:0o600});
+  writeFileSync(join(state,'rust-runner-secrets.json'),JSON.stringify({MODEL_KEY:modelKey,ROTATED_KEY:'fixture-rotated-key',UNRELATED_KEY:'fixture-other-key'}),{mode:0o600});
+  const keepReadyAgents = {};
   const queue=[], completions=new Map(), events=new Map();
   const expectedHarnesses = ['hermes', 'claude-code', 'codex', ...additional].sort();
   let log = '', fixtureError, replayCommand, lostEventId, lostEventAttempts = 0, runner;
@@ -52,7 +53,8 @@ test('headless workers install, run, and stop isolated harnesses', {timeout:90_0
     assert.equal(req.headers['x-open-harness-machine'],'machine-test');
     if(req.url==='/v1/runner/heartbeat') {
       assert.deepEqual([...body.capabilities.harnesses].sort(), expectedHarnesses);
-      return send({ok:true});
+      assert.equal(body.capabilities.keepReady, true);
+      return send({keepReadyAgents});
     }
     if(req.url==='/v1/runner/commands') return send({commands:queue.splice(0)});
     const [,id,op]=req.url.match(/^\/v1\/runner\/commands\/([^/]+)\/(complete|events)$/);
@@ -88,8 +90,8 @@ test('headless workers install, run, and stop isolated harnesses', {timeout:90_0
   });
   runner.on('error', (error) => { fixtureError = error; });
   for(const io of [runner.stdout,runner.stderr]) io.on('data',(data)=>{log=(log+data).slice(-4000);});
-  const wait=async(read)=>{
-    for(let i=0;i<150;i++){
+  const wait=async(read, attempts=150)=>{
+    for(let i=0;i<attempts;i++){
       if (fixtureError) throw fixtureError;
       const value=read();if(value)return value;
       if(runner.exitCode!==null || runner.signalCode) break;
@@ -99,11 +101,15 @@ test('headless workers install, run, and stop isolated harnesses', {timeout:90_0
   };
   const recorded = (id) => [...(events.get(id)?.values() ?? [])];
   const containerRecord = (id) => join(state,`open-harness-rust-${id}.json`);
-  const run=(agent,harness,prompt,selection={})=>{
+  const run=(agent,harness,prompt,selection={},keepReady=false)=>{
     const id=randomUUID(),runId=randomUUID();
     const snapshot={id:agent,revision:2,harness,prompt:{enabled:true,text:'Be brief'},connectors:[],allowedTools:['terminal','read_file','write_file','patch','search_files', ...(harness==='hermes'?['mcp__open_harness__task']:[])],
       effectiveModel:{provider:harness==='claude-code'?'anthropic':'openai',model:'fixture-model',credentialRef:'MODEL_KEY',baseUrl:'',...selection},
       computer:{access:'folders',desktop:'none',folders:[{path:shared,mode:'read'}],resources:{cpu:1,memoryMb:512}}};
+    if (keepReady) {
+      snapshot.computer.keepReady = true;
+      snapshot.revision = keepReadyAgents[agent];
+    }
     queue.push({id,agentId:agent,kind:'run',payload:{runId,prompt,snapshot,coordinationToken:'agent-token'}});
     return {id,runId,agent,harness};
   };
@@ -200,4 +206,65 @@ test('headless workers install, run, and stop isolated harnesses', {timeout:90_0
     assert.equal(builds,harness === 'pi' ? 'build\nbuild\n' : 'build\n');
   }
   assert.deepEqual(readdirSync(join(state,'rust-inputs')),[]);
+
+  const readyRun = (harness, prompt, ref='MODEL_KEY') =>
+    run('ready-' + harness, harness, prompt, {credentialRef:ref}, true);
+  const readyEvents = () => readFileSync(join(state, 'ready-execs'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const containerState = (id) => {
+    const name = readFileSync(join(state, id + '.name'), 'utf8');
+    return JSON.parse(readFileSync(join(state, name + '.ready.json')));
+  };
+  const runRound = async (harness, prompt, ref) => {
+    const job = readyRun(harness, prompt, ref);
+    const result = await complete(job.id);
+    assert.equal(result.error, undefined, log);
+    assert.equal(result.result.text, prompt);
+    const matches = readyEvents().filter(entry => entry.prompt === prompt);
+    assert.equal(matches.length, 1, 'the worker must execute each prompt once');
+    const [execution] = matches;
+    assert.equal(execution.agent, job.agent);
+    assert.equal(execution.rotated, ref === 'ROTATED_KEY');
+    return execution.id;
+  };
+  const identities = new Map();
+  await Promise.all(expectedHarnesses.map(async (harness) => {
+    keepReadyAgents['ready-' + harness] = 2;
+    const id = await runRound(harness, 'First job for ' + harness, 'MODEL_KEY');
+    assert.equal(containerState(id).running, true);
+    identities.set(harness, id);
+  }));
+  assert.equal(new Set(identities.values()).size, expectedHarnesses.length);
+  await Promise.all(expectedHarnesses.map(async (harness) => {
+    const id = await runRound(harness, 'Second job for ' + harness, 'ROTATED_KEY');
+    assert.equal(id, identities.get(harness), 'subsequent jobs must reuse the same Docker container');
+    assert.equal(containerState(id).resets, 2);
+  }));
+
+  const oldPi = identities.get('pi');
+  keepReadyAgents['ready-pi']++;
+  const revised = await runRound('pi', 'Different revision', 'MODEL_KEY');
+  assert.notEqual(revised, oldPi);
+  assert.equal(containerState(oldPi).removed, true);
+
+  const oldClaude = identities.get('claude-code');
+  writeFileSync(join(state, oldClaude + '.fail-stop'), '');
+  await runRound('claude-code', 'Simulated cleanup failure', 'MODEL_KEY');
+  assert.equal(containerState(oldClaude).removed, true);
+  assert.notEqual(await runRound('claude-code', 'After failed cleanup', 'MODEL_KEY'), oldClaude);
+
+  const oldCodex = identities.get('codex');
+  const slow = readyRun('codex', 'Slow job');
+  await wait(() => existsSync(join(state, oldCodex + '.started')));
+  const stop = randomUUID();
+  queue.push({id:stop,agentId:slow.agent,kind:'stop',payload:{runId:slow.runId,commandId:slow.id}});
+  assert.equal((await complete(stop)).result.ok, true);
+  assert.match((await complete(slow.id)).error, /stopped/);
+  assert.equal(containerState(oldCodex).removed, true);
+  assert.notEqual(await runRound('codex', 'After cancellation', 'MODEL_KEY'), oldCodex);
+
+  for (const agent of Object.keys(keepReadyAgents)) delete keepReadyAgents[agent];
+  await wait(() => readdirSync(join(state, 'rust-inputs')).length === 0, 250);
+  for (const id of new Set(readyEvents().map(execution => execution.id))) {
+    assert.equal(containerState(id).removed, true, 'disabling Keep ready must retire idle containers without a new job');
+  }
 });

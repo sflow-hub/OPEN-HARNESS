@@ -111,7 +111,7 @@ pub fn harness_upgrade(machine: &Value, harness: &str) -> Option<String> {
     }
     let name = harnesses::find(harness)?.name;
     Some(format!(
-        "Update the Open Harness worker on this computer. Retry {name} after the worker checks in."
+        "Update the Open Harness worker on this computer to use {name}."
     ))
 }
 fn public_key(input: &str) -> Result<PKey<Public>> {
@@ -339,7 +339,7 @@ fn machine_capabilities(caps: &Value) -> Value {
                 .collect()
         },
     );
-    json!({"container":caps["container"].as_bool().unwrap_or(false),"workerLaunch":caps["workerLaunch"] == true,"direct":false,"desktop":false,"virtualDesktop":false,"detail":"Headless container worker.","harnesses":ids})
+    json!({"container":caps["container"].as_bool().unwrap_or(false),"workerLaunch":caps["workerLaunch"] == true,"keepReady":caps["keepReady"] == true,"direct":false,"desktop":false,"virtualDesktop":false,"detail":"Headless container worker.","harnesses":ids})
 }
 #[derive(Clone)]
 pub struct Identity(pub String);
@@ -370,9 +370,24 @@ async fn heartbeat(
             }
         }
     }
-    let machine = info(&tx, &machine)?;
+    let mut response = info(&tx, &machine)?;
+    if response["capabilities"]["keepReady"] == true {
+        let mut query = tx.prepare(
+            "SELECT p.id, p.revision FROM agent_profiles p
+             WHERE json_extract(p.json, '$.computer.machineId') = ?1
+               AND json_extract(p.json, '$.computer.keepReady') = 1
+               AND NOT EXISTS (SELECT 1 FROM agent_transfers t
+                               WHERE t.agent_id = p.id AND t.state NOT IN ('failed','completed'))",
+        )?;
+        let assigned = query
+            .query_map([public(&machine)], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        response["keepReadyAgents"] = json!(assigned);
+    }
     tx.commit()?;
-    Ok(Json(machine))
+    Ok(Json(response))
 }
 fn uncertain(db: &Connection, cmd: &Value, message: &str) -> Result<()> {
     let key = cmd["id"].as_str().unwrap();

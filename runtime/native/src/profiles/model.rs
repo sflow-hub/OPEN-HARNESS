@@ -136,6 +136,7 @@ pub struct Computer {
     pub desktop: String,
     pub folders: Vec<Folder>,
     pub reserve_machine: bool,
+    pub keep_ready: bool,
     pub resources: Resources,
 }
 impl Default for Computer {
@@ -146,6 +147,7 @@ impl Default for Computer {
             desktop: "none".into(),
             folders: vec![],
             reserve_machine: false,
+            keep_ready: false,
             resources: Resources::default(),
         }
     }
@@ -310,7 +312,14 @@ impl Profile {
             allowed_tools: DEFAULT_TOOLS.iter().map(|&s| s.into()).collect(),
             board: Board::default(),
             connectors: vec![],
-            computer: Computer::default(),
+            computer: Computer {
+                keep_ready: agent
+                    .get("keepReady")
+                    .map(|value| value.as_bool().context("Invalid keep ready setting."))
+                    .transpose()?
+                    .unwrap_or(false),
+                ..Computer::default()
+            },
         }
         .validate(false)
     }

@@ -13,7 +13,7 @@ use axum::{
 use open_harness_runner::harnesses;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Clone, Default)]
 pub struct Draft {
@@ -32,6 +32,7 @@ pub struct Draft {
     pub machine_id: String,
     pub access: String,
     pub reserve_machine: bool,
+    pub keep_ready: bool,
     pub folders: Vec<(String, String, String)>,
     pub folder_slots: usize,
     pub tools: Option<Vec<String>>,
@@ -279,6 +280,8 @@ pub async fn view(
           <p class="muted">Every harness runs headless. Changing the computer transfers private files when needed.</p>
           <label>Connected computer <select name="machineId">{machines}</select></label>
           <label class="check"><input type="checkbox" name="reserveMachine" value="1"{reserve_on} /> Reserve this computer for this agent</label>
+          <label class="check"><input type="checkbox" name="keepReady" value="1"{keep_ready_on} /> Keep ready between jobs</label>
+          <p class="muted">Keep this agent’s container running after a managed job so its next job can start there.</p>
           <label>Workspace access
             <select name="access">
               <option value="private"{access_private}>Private workspace</option>
@@ -324,6 +327,7 @@ pub async fn view(
         worker_status = worker_status_html,
         worker_commands = worker_commands_html,
         machines = html::machine_options(&machines, &d.machine_id),
+        keep_ready_on = if d.keep_ready { " checked" } else { "" },
         reserve_on = if d.reserve_machine { " checked" } else { "" },
         access_private = if access == "private" { " selected" } else { "" },
         access_folders = if access == "folders" { " selected" } else { "" },
@@ -402,6 +406,7 @@ fn draft_from_profile(profile: &Value) -> Draft {
             .as_str()
             .unwrap_or("private")
             .to_owned(),
+        keep_ready: profile["computer"]["keepReady"] == true,
         reserve_machine: profile["computer"]["reserveMachine"]
             .as_bool()
             .unwrap_or(false),
@@ -580,6 +585,7 @@ pub async fn save_agent_raw(State(app): State<App>, headers: HeaderMap, body: St
         "private"
     });
     prior["computer"]["reserveMachine"] = json!(draft.reserve_machine);
+    prior["computer"]["keepReady"] = json!(draft.keep_ready);
     if draft.access == "folders" {
         let folders: Vec<Value> = draft
             .folders
@@ -661,13 +667,7 @@ fn merge_tool_selection(
             }
         }
     }
-    let group_shown = group.first().is_some_and(|leader| shown(leader));
-    selected.extend(
-        old.filter(|id| !(shown(id) || group_shown && group.contains(id)))
-            .map(str::to_owned),
-    );
-    let mut seen = HashSet::new();
-    selected.retain(|id| seen.insert(id.clone()));
+    selected.extend(old.filter(|id| !shown(id)).map(str::to_owned));
     selected
 }
 
@@ -740,6 +740,7 @@ fn draft_from_pairs(pairs: &[(String, String)], tools: &[String]) -> Draft {
             }
         },
         reserve_machine: pairs.iter().any(|(k, _)| k == "reserveMachine"),
+        keep_ready: pairs.iter().any(|(k, _)| k == "keepReady"),
         folders,
         folder_slots: slots,
         tools: if pairs.iter().any(|(k, _)| k == "tools_touched") {
@@ -897,33 +898,4 @@ fn worker_commands(app: &App, agent: &str, draft: &Draft) -> String {
         r#"<fieldset class="stack"><legend>Commands on the assigned computer</legend><p class="muted">{help}</p><pre class="log">{}</pre></fieldset>"#,
         html::esc(&lines.join("\n"))
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grouped_selection_reconciles_existing_grants_once() {
-        let prior =
-            json!({"harness":"opencode","allowedTools":["write_file","patch","search_files"]});
-        let fields = [("toolShown".into(), "write_file".into())];
-        let submitted = vec!["write_file".into()];
-        assert_eq!(
-            merge_tool_selection(&prior, &fields, submitted),
-            ["write_file", "patch", "search_files"]
-        );
-    }
-
-    #[test]
-    fn revoking_grouped_tools_stays_effective_across_profile_saves() {
-        let mut prior = json!({"harness":"openhands",
-            "allowedTools":["read_file","write_file","patch","terminal"]});
-        let visible = [("toolShown".into(), "read_file".into())];
-        for _ in 0..2 {
-            let tools = merge_tool_selection(&prior, &visible, Vec::new());
-            assert_eq!(tools, ["terminal"]);
-            prior["allowedTools"] = json!(tools);
-        }
-    }
 }

@@ -410,6 +410,12 @@ pub fn pump(app: &App) -> Result<()> {
                 capabilities["container"] == true,
                 "Start the assigned worker's container engine before running this agent."
             );
+            if !terminal && snapshot["computer"]["keepReady"] == true {
+                ensure!(
+                    capabilities["keepReady"] == true,
+                    "Update the assigned Open Harness worker or turn off Keep ready between jobs in the agent profile."
+                );
+            }
             if terminal || snapshot["modelAuth"] == "chatgpt-plan" {
                 ensure!(
                     capabilities["workerLaunch"] == true,

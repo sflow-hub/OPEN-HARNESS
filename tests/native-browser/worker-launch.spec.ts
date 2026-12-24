@@ -130,6 +130,25 @@ test('non-Codex profiles keep configured billing without a plan select', async (
   await expect(page.getByText(/ChatGPT plan usage applies/)).toHaveCount(0);
 });
 
+test('the agent profile saves and clears Keep ready between jobs', async ({ page }) => {
+  await page.goto(base);
+  await page.getByRole('link', { name: 'New agent' }).click();
+  const create = page.locator('form[action="/ui/agents/create"]');
+  await create.getByLabel('Name', { exact: true }).fill('Available agent');
+  await create.getByLabel('ID', { exact: true }).fill('available-agent');
+  await create.getByRole('button', { name: 'Create agent' }).click();
+
+  const profile = page.locator('form[action="/ui/profile/agent"]');
+  const keepReady = profile.getByLabel('Keep ready between jobs');
+  await expect(keepReady).not.toBeChecked();
+  for (const enabled of [true, false]) {
+    await keepReady.setChecked(enabled);
+    await profile.getByRole('button', { name: 'Save profile' }).click();
+    await page.reload();
+    await expect(keepReady).toBeChecked({ checked: enabled });
+  }
+});
+
 test('Claude Code worker launch surfaces the terminal command', async ({ page }) => {
   await page.goto(base);
   await page.getByRole('link', { name: 'New agent' }).click();

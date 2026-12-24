@@ -147,6 +147,9 @@ enum AgentAction {
         /// Allow local commands on the assigned machine to launch this agent.
         #[arg(long)]
         worker_launch: bool,
+        /// Keep this agent’s container running between managed jobs.
+        #[arg(long)]
+        keep_ready: bool,
     },
     /// Change worker launch access or billing for an existing agent.
     Access {
@@ -458,9 +461,10 @@ pub async fn main() -> Result<()> {
                             credential_ref,
                             model_auth,
                             worker_launch,
+                            keep_ready,
                         },
                 } => {
-                    let mut p = json!({"name":name,"harness":harness,"modelAuth":model_auth,"workerLaunch":worker_launch});
+                    let mut p = json!({"name":name,"harness":harness,"modelAuth":model_auth,"workerLaunch":worker_launch,"keepReady":keep_ready});
                     if let Some(id) = id {
                         p["id"] = json!(id);
                     }
