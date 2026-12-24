@@ -1,5 +1,55 @@
 # Runtime verification
 
+## Regular Linux install, native Firefox and a live Atlas edit (2026-11-18 UTC)
+
+The existing Ubuntu 24.04 ARM64 installation was updated from a verified GitHub
+main ZIP at `2ee32df4fa5f15ac18875bb097f578781510985e`. The source now lives under
+`~/Applications/Open Harness/releases/main-2ee32df4fa5f`, with a stable `current`
+symlink and installed application/Desktop shortcuts. The regular `open-harness`
+Compose project retained its original data, control and private-engine volumes.
+A stopped-volume backup passed full persistent-file and SQLite integrity checks.
+
+Xorg, Xfce, Thunar, Zenity and signed Firefox were installed on native Linux
+storage, using the regular user's home. Double-clicking the permanent shortcut,
+choosing the local model and using the normal browser handoff paired default
+Firefox without terminal input, copied links or browser overrides. GUI Save and
+test switched the saved workspace model to the bundled `atlas-linux` service;
+its real file-write/readback verification passed. The existing verified Qwen
+weights were reused without another download. The old native model service and
+forwarder were stopped and disabled; inference used the Linux Compose model.
+
+The first heading request was cancelled with its visible Stop task control after
+Atlas read large sections of the wrong source file. A clearer, ordinary request
+to search all dashboard files for the exact heading succeeded without a filename
+hint or manual edit. Run `5c2c159e-15ea-40f2-b9e5-414dde0be8a3` used `search_files`
+and `patch`, completing in about 194 seconds. The only change was replacing
+“What would you like done?” with “What shall we create today?” in
+`components/assistant-workspace.tsx`. The coordinator compiled 70 source files.
+This trial required that prompt retry; it does not establish first-attempt
+reliability for arbitrary requests on the small CPU model.
+
+Native Firefox showed the new heading in Preview and after Apply. Reopening
+through the same Desktop shortcut retained it. After Undo and another Desktop
+launch, the original heading returned. Proposal
+`a7e3acd8-9882-4e93-b0fb-8f3f38d2cc22` ended `undone`, with no active dashboard
+revision or active runs. The saved model stayed at workspace revision 9.
+
+Final checks preserved all 1,138 historical coordinator rows, three agent
+profiles, eight original conversations/runs, both existing shared files and all
+580 protected files. All 28 original Hermes messages and eight session identities
+and contents remained intact. Hermes's documented startup orphan reaper finalized
+only the old sessions' previously empty end timestamps/reasons. Generated logs,
+model caches and runtime configuration were checked separately from user files.
+
+AppArmor stayed active with `kernel.apparmor_restrict_unprivileged_userns=1`.
+Firefox retained the shipped `firefox (unconfined)` profile and explicit userns
+permission; its content processes had `NoNewPrivs=1` and `Seccomp=2`. All four
+regular Compose services were healthy with persistent restart policies, and the
+model exposed no host port. The desktop/browser were left running. LightDM is
+configured for normal future logins without automatic login; reboot was not part
+of this acceptance. Private backups and redacted receipts remain on the VM under
+`~/.local/share/open-harness-upgrades/20261118-2ee32df4fa5f`.
+
 ## Linux default browser from the native desktop (2026-11-17 UTC)
 
 An Ubuntu 24.04 ARM64 guest downloaded the `main` source ZIP at
